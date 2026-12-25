@@ -1,12 +1,25 @@
 # Bloodhound
 
-**Find the file, see what it is, and get back to work.** Bloodhound is a local-first terminal file explorer and search tool written in [Blood](https://blood-lang.org/) for Windows x86-64.
+**Find the file, see what it is, and get back to work.** Bloodhound is a local-first terminal file explorer and search tool written in [Blood](https://blood-lang.org/) for Windows, macOS, and Linux.
 
 Use `browse` to navigate a project, rank filename matches, preview source or logs, and open a file or hand its path to PowerShell. Use `search` for scripts and pipelines. Both commands scan on demand without a persistent index or network service. Bloodhound reads file contents only when you explicitly request a preview.
 
-## Install on Windows
+## Get Bloodhound
 
-Download **`Bloodhound-<version>-Windows-x64-Setup.exe`** from [GitHub Releases](https://github.com/scout0773/bloodhound/releases) as soon as a release is published. Run the installer, then open a **new terminal**:
+Download the package matching your machine from [GitHub Releases](https://github.com/scout0773/bloodhound/releases). You do **not** need the Blood compiler to run a release binary.
+
+| Platform | Download | Requirements |
+| --- | --- | --- |
+| Windows x64 | `Windows-x64-Setup.exe` or `Windows-x64-Portable.zip` | Windows 11, 64-bit Intel or AMD |
+| macOS Apple Silicon | `macOS-arm64.tar.gz` | macOS 15 or later |
+| Linux x64 | `Linux-x64.tar.gz` | Ubuntu 24.04 or a compatible glibc distribution |
+| Linux ARM64 | `Linux-arm64.tar.gz` | Ubuntu 24.04 or a compatible glibc distribution |
+
+Intel Macs, Windows ARM64, mobile, BSD, and Alpine/musl do not have release builds. On macOS or Linux, extract the archive and run `./hound` in a terminal. To use `hound` from any directory, move it into a directory on your `PATH`, such as `~/.local/bin`. The macOS archive is unsigned and not notarized; if macOS blocks it, follow [Apple’s instructions for opening a trusted app](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unidentified-developer-mh40616/mac), or use the source build below.
+
+### Windows setup
+
+Run the installer, then open a **new terminal**:
 
 ```powershell
 hound                              # Browse the current folder
@@ -20,7 +33,7 @@ The installer needs no administrator rights. By default it adds `hound` to your 
 
 ## Build from source
 
-Use Windows 11 x86-64, PowerShell, [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), and the native toolchain from the [Blood Windows guide](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md): Clang 16 or newer, `lld-link`, MSVC C++ tools, and the Windows SDK. Blood's Windows support is experimental; this milestone was verified with LLVM 23.1.7. The manifest pins the Blood version.
+Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). Use Xcode Command Line Tools on macOS, Clang 16 or newer on Linux, or the requirements in the [Blood Windows guide](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md) on Windows. The manifest pins the Blood version.
 
 From the checkout root:
 
@@ -31,6 +44,14 @@ blood build -o build/hound.exe
 .\build\hound.exe --help
 .\build\hound.exe
 .\build\hound.exe search --files --extension blood --exclude-dir build .blood .
+```
+
+On macOS or Linux:
+
+```sh
+blood pkg fetch
+blood build -o build/hound
+./build/hound
 ```
 
 ## Browse interactively
@@ -59,6 +80,8 @@ The browser starts in the current directory if you omit the path. Folders appear
 Picking prints the absolute path after the browser restores the terminal. For shell workflows, `--pick-to FILE` writes the selection to a new UTF-8 file instead; it refuses to overwrite an existing file. Quitting without a selection creates no file. `browse` needs interactive stdin and stdout; keep it out of pipelines and use `search` for piped results.
 
 **File actions:** press `Enter` on a file for **Open with…** (`o`), **Reveal in folder** (`g`), **Pick path** (`p`), or **Preview text** (`v`). Open with starts with apps Windows recommends for the extension. Type an app or executable name to fuzzy-search those apps, Windows App Paths registrations, and `.exe` files in local, absolute `PATH` directories. For example, `Z` or `Zd` can find `Zed.exe` even for a file type Zed hasn't registered. `[program]` results may not support the file type. The selected executable's absolute path appears below the list when available. Use arrows to select, `Enter` to open, or `Esc` to go back. Bloodhound leaves default associations alone. The chosen app may open its own window. Native executable and shell-link files cannot be opened as documents.
+
+On macOS, Open with offers the default macOS app through `/usr/bin/open`. On Linux, it offers the default desktop app when `xdg-open` is installed. On both, typing searches executable programs in absolute `PATH` directories. The default desktop option requires a graphical session; browsing, previewing, and search also work in an ordinary terminal without one.
 
 **Recursive find:** `f` searches below the current folder using ASCII-insensitive substring matching. Start directly in this view with `browse --find QUERY [ROOT]`. Exact filenames come first, then exact stems, prefixes, and other substring matches. Shallower files win ties within each group, followed by name and path. A background worker scans the tree and keeps the best 200 results in memory, so a strong match near the end of the scan can still rank first. Use `/` to edit the query, `g` to reveal a file, and `Esc` to return to browsing and cancel the scan. Cancellation may wait for the current filesystem call. `.git` directories are always pruned in this view.
 
@@ -120,9 +143,9 @@ hound search --exclude-dir node_modules --exclude-dir build `
 | [`src/cli/`](src/cli/) | Typed argument parsing, search output, and CLI tests |
 | [`src/browser/`](src/browser/) | Directory navigation, terminal UI, bounded result ranking, file preview, and browser tests |
 | [`src/search/`](src/search/) | Query matching, entry filters, filesystem traversal, and matching tests |
-| [`src/platform/`](src/platform/) | Windows file association discovery and app invocation |
+| [`src/platform/`](src/platform/) | Desktop openers and executable discovery |
 | [`src/benchmark/`](src/benchmark/) | Reproducible filesystem search benchmark |
-| [`packaging/windows/`](packaging/windows/) | Per-user installer and release packaging |
+| [`packaging/`](packaging/) | Desktop release packaging and Windows installer |
 
 The recursive picker runs on one scoped worker and ignores superseded results. The app picker queries Windows Shell associations on demand and invokes the exact registered handler the user selects. The browser keeps its state and remains in the terminal.
 
@@ -135,9 +158,9 @@ blood check
 blood lint
 ```
 
-### Package a Windows release
+### Package a desktop release
 
-With Inno Setup 6 installed, run `.\packaging\windows\build-release.ps1` from the checkout root. Pass `-InnoCompiler 'C:\path\to\ISCC.exe'` if necessary. The installer, portable ZIP, and SHA-256 hashes appear in `build/release/`. The [Windows release workflow](.github/workflows/windows-release.yml) builds and tests the package. A version tag matching `package.blood` creates a **draft** GitHub Release; a maintainer reviews and publishes it. The current artifacts are unsigned.
+On Windows with Inno Setup 6 installed, run `.\packaging\windows\build-release.ps1`. Pass `-InnoCompiler 'C:\path\to\ISCC.exe'` if necessary. On macOS or Linux, run `sh packaging/unix/build-release.sh`. Packages appear in `build/release/`. The [desktop release workflow](.github/workflows/release.yml) builds and tests each target. A version tag matching `package.blood` creates a **draft** GitHub Release with SHA-256 checksums; a maintainer reviews and publishes it.
 
 ## Benchmark
 

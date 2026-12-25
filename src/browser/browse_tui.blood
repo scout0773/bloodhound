@@ -44,7 +44,7 @@ priv struct FileMenu {
 }
 
 priv fn FileMenu.available(menu: FileMenu) -> bool {
-    std.os.target() is .Windows && can_open_document(menu.path)
+    can_open_document(menu.path)
 }
 
 priv fn display_path(text: str) -> str {

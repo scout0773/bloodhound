@@ -170,7 +170,7 @@ test "help and version are successful informational commands" {
         assert output.contains("Usage: hound <COMMAND>")
         assert output.contains("--exclude-dir")
         assert output.contains("--pick-to")
-        assert output.contains("Bloodhound 0.1.0")
+        assert output.contains("Bloodhound 0.2.0")
     }
 }
 

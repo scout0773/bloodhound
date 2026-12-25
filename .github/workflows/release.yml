@@ -1,0 +1,91 @@
+name: Desktop release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            target: Windows-x64
+          - runner: ubuntu-24.04
+            target: Linux-x64
+          - runner: ubuntu-24.04-arm
+            target: Linux-arm64
+          - runner: macos-15
+            target: macOS-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'blood-install.ps1'
+          Invoke-WebRequest 'https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.ps1' -OutFile $setup
+          & $setup -Version 0.0.23 -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - name: Install Blood on macOS or Linux
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y clang-18
+            echo 'BLOOD_CC=clang-18' >> "$GITHUB_ENV"
+          fi
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh -o blood-install.sh
+          sh blood-install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, lint, and test
+        shell: pwsh
+        run: |
+          foreach ($step in @(@('pkg','fetch'), @('check'), @('lint'), @('test','--release'))) {
+            & blood @step
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Package Windows installer and ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./packaging/windows/build-release.ps1
+          Remove-Item -LiteralPath build/release/SHA256SUMS.txt
+      - name: Package and smoke-test macOS or Linux
+        if: runner.os != 'Windows'
+        shell: bash
+        run: sh packaging/unix/build-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bloodhound-${{ matrix.target }}
+          path: build/release/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Bloodhound-*
+          merge-multiple: true
+          path: release
+      - name: Checksum and create draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd release
+          sha256sum Bloodhound-* > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --generate-notes --title "Bloodhound $GITHUB_REF_NAME"

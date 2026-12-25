@@ -176,14 +176,12 @@ pub layer FileOpener.Windows: FileOpener needs { WinFileOpener, WinAssocVtable, 
     fn apps(path: str) -> Vec<OpenApp> fails { OpenError } { windows_apps(path)? }
     fn programs() -> Vec<OpenApp> { installed_programs() }
     fn launch(path: str, app: OpenApp) fails { OpenError } {
-        if app.direct { launch_program(path, app.executable)? }
+        if app.direct {
+            if !local_program_path(app.executable) { fail OpenError { message: "The program must be a local executable with an absolute path" } }
+            launch_program(path, app.executable)?
+        }
         else { windows_launch(path, app)? }
     }
-}
-
-pub layer FileOpener.Unsupported: FileOpener {
-    fn apps(_path: str) -> Vec<OpenApp> fails { OpenError } { fail OpenError { message: "Open with is available on Windows only" } }
-    fn launch(_path: str, _app: OpenApp) fails { OpenError } { fail OpenError { message: "Open with is available on Windows only" } }
 }
 
 // Keep native launchers and shell links out of the document chooser. Source files are allowed.

@@ -87,9 +87,6 @@ priv fn path_programs() -> Vec<OpenApp> needs { std.sys.Env, std.sys.Fs } {
 
 priv fn launch_program(path: str, executable: str) needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
     try {
-        if !local_program_path(executable) {
-            fail OpenError { message: "The program must be a local executable with an absolute path" }
-        }
         let meta = std.sys.Fs.lstat(executable)?
         if !(meta.kind is .File) { fail OpenError { message: "The executable is no longer available" } }
         let cmd = std.sys.command(executable)

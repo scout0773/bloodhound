@@ -13,7 +13,7 @@ pub fn main() -> u8 {
                         provide { WinFileOpener, WinAssocVtable, WinAppPaths, FileOpener.Windows } { run_browse_command(args) }
                     }
                 } else {
-                    provide { FileOpener.Unsupported } { run_browse_command(args) }
+                    provide { FileOpener.Desktop } { run_browse_command(args) }
                 }
             },
         }

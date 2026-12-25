@@ -1,0 +1,49 @@
+namespace bloodhound
+
+priv fn desktop_program(path: str, label: str) -> Option<OpenApp> needs { std.sys.Fs } {
+    if !std.path.is_abs_in(.Posix, path) { return .None }
+    let .Ok(resolved) = try std.sys.Fs.resolve(path) else { return .None }
+    let .Ok(meta) = try std.sys.Fs.lstat(resolved) else { return .None }
+    if !(meta.kind is .File) || (meta.mode & 0o111) == 0 { return .None }
+    .Some(OpenApp { id: path.clone(), label: label.clone(), executable: resolved, direct: true })
+}
+
+priv fn desktop_programs() -> Vec<OpenApp> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let apps: Vec<OpenApp> = []
+    let dirs: Set<str> = []
+    for dir in path.split(":") {
+        if !std.path.is_abs_in(.Posix, dir) { continue }
+        let .Ok(folder) = try std.sys.Fs.resolve(dir) else { continue }
+        if !dirs.insert(folder.clone()) { continue }
+        let .Ok(entries) = try std.sys.Fs.list(folder) else { continue }
+        for entry in entries {
+            if !(entry.kind is .File | .Symlink) { continue }
+            if desktop_program(std.path.join_in(.Posix, folder, entry.name), entry.name) is .Some(app) { apps.push(app) }
+        }
+    }
+    apps
+}
+
+pub layer FileOpener.Desktop: FileOpener needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn apps(_path: str) -> Vec<OpenApp> {
+        if std.os.target() is .MacOs {
+            if desktop_program("/usr/bin/open", "Default macOS application") is .Some(app) { return [app] }
+        } else if std.os.target() is .Linux {
+            let path = std.sys.Env.var("PATH") ?? ""
+            for dir in path.split(":") {
+                if !std.path.is_abs_in(.Posix, dir) { continue }
+                if desktop_program(std.path.join_in(.Posix, dir, "xdg-open"), "Default desktop application") is .Some(app) { return [app] }
+            }
+        }
+        []
+    }
+
+    fn programs() -> Vec<OpenApp> { desktop_programs() }
+
+    fn launch(path: str, app: OpenApp) fails { OpenError } {
+        if desktop_program(app.id, app.label) is .Some(current) && current.executable == app.executable {
+            launch_program(path, current.executable)?
+        } else { fail OpenError { message: "The selected executable changed or is no longer available" } }
+    }
+}
