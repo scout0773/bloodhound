@@ -1,0 +1,90 @@
+namespace bloodhound
+
+pub struct SearchOptions {
+    max_depth: u64 = std.u64.MAX,
+    limit: u64 = std.u64.MAX,
+    hidden: bool = false,
+    excluded_dirs: Vec<str> = [],
+}
+
+@derive(Copy)
+pub struct SearchStats {
+    files_examined: u64 = 0,
+    directories_examined: u64 = 0,
+    directories_listed: u64 = 0,
+    matches: u64 = 0,
+    limit_reached: bool = false,
+    unreadable_dirs: u64 = 0,
+    unrepresentable_names: u64 = 0,
+}
+
+pub service SearchSink {
+    fn emit(path: str) fails { std.sys.IoError }
+    fn report(path: str, detail: str)
+}
+
+priv struct Directory {
+    path: str,
+    depth: u64,
+}
+
+/// Walk one root without retaining results. List each visited directory once;
+/// the frontier holds only directories waiting to be listed.
+pub fn search(root: str, query: Query, options: SearchOptions) -> SearchStats
+    needs { std.sys.Fs, SearchSink } fails { std.sys.IoError } {
+    let resolved = std.sys.Fs.resolve(root)?
+    let root_stat = std.sys.Fs.stat(resolved)?
+    if !(root_stat.kind is .Dir) { fail std.sys.io(.NotDir, root) }
+
+    let stats = SearchStats {}
+    if options.limit == 0 {
+        stats.limit_reached = true
+        return stats
+    }
+    if options.max_depth == 0 { return stats }
+    let flavor = std.path.host_flavor()
+    let pending: Vec<Directory> = [Directory { path: resolved, depth: 0 }]
+    loop {
+        let .Ok(directory) = try pending.pop() else { break }
+        let listing = try {
+            std.sys.Fs.list_lossless(directory.path)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                SearchSink.report(directory.path, std.sys.IoKind.message(kind))
+                stats.unreadable_dirs += 1
+                continue
+            },
+        }
+        let invalid = listing.invalid.len()
+        if invalid > 0 {
+            SearchSink.report(directory.path, "skipped $invalid names that cannot be represented as UTF-8")
+            stats.unrepresentable_names += invalid
+        }
+        stats.directories_listed += 1
+        let depth = directory.depth + 1
+        for entry in listing.entries {
+            let is_dir = entry.kind is .Dir
+            if is_dir { stats.directories_examined += 1 }
+            if entry.kind is .File { stats.files_examined += 1 }
+            if !options.hidden && (entry.hidden || entry.name.starts_with(".")) { continue }
+            if is_dir && contains_folded(options.excluded_dirs, entry.name) { continue }
+
+            let accepted = query.accepts(entry, flavor)
+            let descend = is_dir && depth < options.max_depth
+            let name_matches = accepted && !query.full_path && query.matches(entry.name)
+            if !descend && !name_matches && !(accepted && query.full_path) { continue }
+
+            let path = std.path.join_in(flavor, directory.path, entry.name)
+            if name_matches || (accepted && query.full_path && query.matches(path)) {
+                SearchSink.emit(path)?
+                stats.matches += 1
+                if stats.matches == options.limit {
+                    stats.limit_reached = true
+                    return stats
+                }
+            }
+            if descend { pending.push(Directory { path, depth }) }
+        }
+    }
+    stats
+}

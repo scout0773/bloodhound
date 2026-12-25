@@ -2,4 +2,6 @@ Package {
     name: "bloodhound"
     version: "0.1.0"
     entry: "bloodhound.main"
+    toolchain: "0.0.23"
+    caps: [.Env, .Fs, .Stdio]
 }

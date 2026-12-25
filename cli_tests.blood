@@ -1,0 +1,180 @@
+namespace bloodhound
+
+priv fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tree/nested/deep")?
+    std.sys.Fs.make_dir_all("/tree/excluded")?
+    std.sys.Fs.make_dir_all("/tree/.hidden")?
+    std.sys.Fs.make_dir_all("/tree/empty")?
+    std.sys.write_text("/tree/Note.TXT", "")?
+    std.sys.write_text("/tree/nested/note.md", "")?
+    std.sys.write_text("/tree/nested/deep/note.txt", "")?
+    std.sys.write_text("/tree/excluded/note.txt", "")?
+    std.sys.write_text("/tree/.hidden/note.txt", "")?
+    std.sys.write_text("/tree/.note.txt", "")?
+    std.sys.write_text("/tree/other.log", "")?
+}
+
+priv fn terminal_paths() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.text.replace_ascii_byte(std.sys.Stdio.Capture.stdout_text()?, '\\', '/')
+}
+
+test "search recurses into nested directories and reports counts" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        assert run_cli(["search", "note", "/tree"]) == 0
+        let paths = terminal_paths()?
+        assert paths.lines().len() == 4
+        assert paths.contains("/tree/Note.TXT\n")
+        assert paths.contains("/tree/nested/note.md\n")
+        assert paths.contains("/tree/nested/deep/note.txt\n")
+        assert paths.contains("/tree/excluded/note.txt\n")
+        assert !paths.contains(".hidden")
+        assert !paths.contains("other.log")
+        assert !paths.contains(".note.txt")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("4 matches; 6 files")
+    }
+}
+
+test "empty directory and no matches succeed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        assert run_cli(["search", "note", "/tree/empty"]) == 0
+        assert (terminal_paths()?).is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("0 matches; 0 files")
+    }
+}
+
+test "extension lists combine with exclusions and prune directories" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        assert run_cli(["search", "note", "/tree", "-e", ".TXT", "-e", "md", "--exclude-extension", "TXT", "--exclude-dir", "excluded"]) == 0
+        assert (terminal_paths()?).ends_with("/tree/nested/note.md\n")
+        assert (terminal_paths()?).lines().len() == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("1 matches; 5 files")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["search", "note", "/tree", "-e", "txt", "-e", "md", "--exclude-dir", "EXCLUDED"]) == 0
+        assert (terminal_paths()?).lines().len() == 3
+        assert !(terminal_paths()?).contains("excluded")
+    }
+}
+
+test "full path search can restrict entry type and depth" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        assert run_cli(["search", "tree", "/tree", "--full-path", "--dirs", "--max-depth", "1"]) == 0
+        let dirs = terminal_paths()?
+        assert dirs.lines().len() == 3
+        assert dirs.contains("/tree/nested\n")
+        assert !dirs.contains("deep")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["search", "nested", "/tree", "--full-path", "--files"]) == 0
+        assert (terminal_paths()?).lines().len() == 2
+        assert !(terminal_paths()?).contains("/tree/nested\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["search", "note", "/tree", "--max-depth", "0"]) == 0
+        assert (terminal_paths()?).is_empty()
+    }
+}
+
+test "hidden entries are opt-in and a result limit stops traversal early" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        assert run_cli(["search", "note", "/tree", "--hidden"]) == 0
+        assert (terminal_paths()?).contains("/tree/.note.txt\n")
+        assert (terminal_paths()?).contains("/tree/.hidden/note.txt\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli(["search", "note", "/tree", "--limit", "1"]) == 0
+        assert (terminal_paths()?).ends_with("/tree/Note.TXT\n")
+        assert (terminal_paths()?).lines().len() == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("1 directories listed")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("limit reached")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["search", "note", "/tree", "--limit", "0"]) == 0
+        assert (terminal_paths()?).is_empty()
+    }
+}
+
+test "invalid queries and flags produce usage errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_cli(["search", "", "/tree"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("query must not be empty")
+        assert run_cli(["search", " ", "/tree"]) == 2
+        assert run_cli(["search", "note", ".", "--limit", "-1"]) == 2
+        assert run_cli(["search", "note", ".", "--dirs", "--files"]) == 2
+        assert run_cli(["search", "note", ".", "--dirs", "-e", "txt"]) == 2
+        assert run_cli(["search", "note", ".", "--fuzzy", "--exact"]) == 2
+        assert run_cli(["search", "note", ".", "-e", "."]) == 2
+        assert run_cli(["search", "note", ".", "--exclude-dir", "a/b"]) == 2
+        assert run_cli(["search", "note", ".", "--unknown"]) == 2
+    }
+}
+
+test "missing roots and file roots are reported" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        assert run_cli(["search", "note", "/missing"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing")
+        assert run_cli(["search", "note", "/tree/Note.TXT"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(std.sys.IoKind.message(.NotDir))
+    }
+}
+
+test "child directory links are neither returned nor traversed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        std.sys.Fs.symlink("/tree", "/tree/nested/note-cycle")?
+        assert run_cli(["search", "note", "/tree", "--max-depth", "6"]) == 0
+        assert (terminal_paths()?).lines().len() == 4
+        assert !(terminal_paths()?).contains("note-cycle")
+    }
+}
+
+priv layer DeniedListing: std.sys.Fs needs { std.sys.Fs } {
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        if dir.ends_with("excluded") { fail std.sys.io_of(std.os.EACCES, dir) }
+        std.sys.Fs.list_lossless(dir)?
+    }
+    ..
+}
+
+test "permission failure reports an incomplete search and keeps accessible results" {
+    provide { std.sys.MemFs, DeniedListing, std.sys.Stdio.Capture } {
+        fixture()?
+        assert run_cli(["search", "note", "/tree"]) == 1
+        assert (terminal_paths()?).contains("/tree/Note.TXT\n")
+        assert (terminal_paths()?).contains("/tree/nested/deep/note.txt\n")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("excluded")
+        let denied = std.sys.io_of(std.os.EACCES, "")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(std.sys.IoKind.message(denied.kind))
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Incomplete search: 1 unreadable directories")
+    }
+}
+
+test "help and version are successful informational commands" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_cli([]) == 0
+        assert run_cli(["search", "--help"]) == 0
+        assert run_cli(["--version"]) == 0
+        let output = terminal_paths()?
+        assert output.contains("Usage: bloodhound <COMMAND>")
+        assert output.contains("--exclude-dir")
+        assert output.contains("bloodhound 0.1.0")
+    }
+}
+
+test "native host traverses an absolute root and matches a UTF-8 filename" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let temp = std.test.TempDir.with_prefix("bloodhound-test")?
+        defer temp.close_quiet()
+        std.sys.Fs.make_dir_all(temp.join("nested")?)?
+        std.sys.write_text(temp.join("nested/Café Note.txt")?, "")?
+        let root = temp.path()
+        assert run_cli(["search", "nested/Café Note.txt", root.clone(), "--full-path"]) == 0
+        assert (terminal_paths()?).ends_with("/nested/Café Note.txt\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        let exact = std.sys.Fs.resolve(temp.join("nested/Café Note.txt")?)?
+        assert run_cli(["search", exact, root, "--full-path", "--exact", "--case-sensitive"]) == 0
+        assert (terminal_paths()?).ends_with("/nested/Café Note.txt\n")
+    }
+}

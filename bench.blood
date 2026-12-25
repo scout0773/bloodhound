@@ -1,0 +1,103 @@
+namespace bloodhound.benchmark
+
+priv layer DiscardMatches: bloodhound.SearchSink needs { std.sys.Stdio } {
+    fn emit(_path: str) {}
+
+    fn report(path: str, detail: str) {
+        std.sys.Stdio.eprintln("bloodhound benchmark: $path: $detail")
+    }
+}
+
+priv fn make_fixture(root: str, groups: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    for group in 0..groups {
+        let dir = std.path.join_in(flavor, root, "group-$group")
+        std.sys.Fs.make_dir_all(dir)?
+        for i in 0..100 {
+            let prefix: str = if i % 10 == 0 { "Needle" } else { "item" }
+            let path = std.path.join_in(flavor, dir, "$prefix-$i.txt")
+            let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+            std.sys.Fs.close(move fd)?
+        }
+    }
+}
+
+priv struct Scenario {
+    label: str,
+    text: str,
+    sensitive: bool,
+    expected: u64,
+}
+
+priv struct UnexpectedCounts { label: str }
+
+priv fn measure(root: str, scenario: Scenario, groups: u64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, UnexpectedCounts } {
+    let query = bloodhound.Query { text: scenario.text.clone(), case_sensitive: scenario.sensitive }
+    let options = bloodhound.SearchOptions {}
+    let samples: Vec<u64> = []
+    let files = groups * 100
+    let expected = groups * scenario.expected
+    for trial in 0..8 {
+        let start = std.perf.now_ns()
+        let stats = provide { DiscardMatches } { bloodhound.search(root, query, options)? }
+        let elapsed = std.perf.now_ns() - start
+        if stats.files_examined != files || stats.matches != expected || stats.directories_listed != groups + 1
+            || stats.unreadable_dirs > 0 || stats.unrepresentable_names > 0 {
+            fail UnexpectedCounts { label: scenario.label.clone() }
+        }
+        if trial != 0 { samples.push(elapsed) }
+    }
+    samples.sort()
+    let dirs = groups + 1
+    std.sys.Stdio.write_out("$files,${scenario.label},$expected,$dirs,${samples[0]},${samples[3]},${samples[6]}\n")?
+}
+
+priv fn benchmark() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, UnexpectedCounts } {
+    let temp = std.test.TempDir.with_prefix("bloodhound-bench")?
+    try {
+        std.sys.Stdio.write_out("files,scenario,matches,dirs_listed,min_ns,median_ns,max_ns\n")?
+        let scenarios: Vec<Scenario> = [
+            Scenario { label: "sensitive_hit", text: "Needle", sensitive: true, expected: 10 },
+            Scenario { label: "sensitive_miss", text: "needle", sensitive: true, expected: 0 },
+            Scenario { label: "insensitive_hit", text: "needle", sensitive: false, expected: 10 },
+            Scenario { label: "insensitive_miss", text: "absent", sensitive: false, expected: 0 },
+        ]
+        let sizes: [u64; 3] = [1, 20, 200]
+        for groups in sizes {
+            let root = temp.join("size-$groups")?
+            make_fixture(root, groups)?
+            for scenario in scenarios { measure(root, scenario, groups)? }
+        }
+        let rss = match std.perf.peak_rss_bytes() {
+            .Some(bytes) => "$bytes bytes",
+            .None => "unavailable on this toolchain",
+        }
+        std.sys.Stdio.eprintln("Benchmark process peak RSS: $rss")
+    } catch {
+        e => {
+            temp.close_quiet()
+            fail e
+        },
+    }
+    temp.close()?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        try {
+            benchmark()?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("bloodhound benchmark: $path: ${std.sys.IoKind.message(kind)}")
+                1
+            },
+            UnexpectedCounts { label } => {
+                std.sys.Stdio.eprintln("bloodhound benchmark: unexpected file or match count for $label")
+                1
+            },
+        }
+    }
+}

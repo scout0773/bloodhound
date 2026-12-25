@@ -1,0 +1,58 @@
+namespace bloodhound
+
+@derive(Copy)
+pub enum MatchMode { Partial, Exact, Fuzzy }
+
+@derive(Copy)
+pub enum EntryFilter { Both, Files, Directories }
+
+pub struct Query {
+    text: str,
+    mode: MatchMode = .Partial,
+    case_sensitive: bool = false,
+    full_path: bool = false,
+    kind: EntryFilter = .Both,
+    extensions: Vec<str> = [],
+    excluded_extensions: Vec<str> = [],
+}
+
+pub fn Query.matches(q: Query, subject: str) -> bool {
+    match q.mode {
+        .Exact => if q.case_sensitive { subject == q.text } else { std.text.eq_ignore_ascii_case(subject, q.text) },
+        .Partial => if q.case_sensitive {
+            subject.contains(q.text)
+        } else {
+            (try std.text.find_fold_from(subject, q.text, 0)).is_ok()
+        },
+        .Fuzzy => fuzzy_match(subject, q.text, q.case_sensitive),
+    }
+}
+
+priv fn fuzzy_match(subject: str, pattern: str, case_sensitive: bool) -> bool {
+    let offset: u64 = 0
+    for c in subject.chars() {
+        if offset == pattern.len() { break }
+        let next = std.text.decode_char(pattern, offset)
+        if c == next.c || (!case_sensitive && c < 128 && next.c < 128 && std.text.fold_char(c) == std.text.fold_char(next.c)) {
+            offset += next.len
+        }
+    }
+    offset == pattern.len()
+}
+
+pub fn Query.accepts(q: Query, entry: std.sys.DirEntry, flavor: std.path.PathFlavor) -> bool {
+    if entry.kind is .Dir {
+        return !(q.kind is .Files) && q.extensions.is_empty()
+    }
+    if !(entry.kind is .File) || q.kind is .Directories { return false }
+    if q.extensions.is_empty() && q.excluded_extensions.is_empty() { return true }
+    let .Some(ext) = std.path.extension_view_in(flavor, entry.name) else { return q.extensions.is_empty() }
+    !contains_folded(q.excluded_extensions, ext) && (q.extensions.is_empty() || contains_folded(q.extensions, ext))
+}
+
+pub fn contains_folded(values: Vec<str>, text: str) -> bool {
+    for value in values {
+        if std.text.eq_ignore_ascii_case(value, text) { return true }
+    }
+    false
+}

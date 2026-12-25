@@ -1,0 +1,18 @@
+namespace bloodhound
+
+test "literal matching distinguishes partial, exact and case-sensitive modes" {
+    assert Query { text: "note" }.matches("Notes.txt")
+    assert !Query { text: "note", case_sensitive: true }.matches("Notes.txt")
+    assert !Query { text: "note" }.matches("Report.txt")
+    assert Query { text: "notes.txt", mode: .Exact }.matches("Notes.txt")
+    assert !Query { text: "notes", mode: .Exact }.matches("Notes.txt")
+    assert !Query { text: "notes.txt", mode: .Exact, case_sensitive: true }.matches("Notes.txt")
+    assert Query { text: "notes.txt", mode: .Exact, case_sensitive: true }.matches("notes.txt")
+}
+
+test "fuzzy matching respects order, case and UTF-8 characters" {
+    assert Query { text: "nrt", mode: .Fuzzy }.matches("Notes.report.txt")
+    assert !Query { text: "tnr", mode: .Fuzzy }.matches("Notes.report.txt")
+    assert !Query { text: "nrt", mode: .Fuzzy, case_sensitive: true }.matches("Notes.report.txt")
+    assert Query { text: "cét", mode: .Fuzzy }.matches("Café.txt")
+}
