@@ -1,0 +1,18 @@
+﻿# Private development roadmap
+ROADMAP.md
+
+# Blood build artifacts and local stores
+.blood/
+target/
+build/
+
+# Editor and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# Temporary files
+tmp/
+temp/
