@@ -95,9 +95,18 @@ bloodhound search [OPTIONS] QUERY [ROOT]
 
 ## Architecture and development
 
-`main.blood` wires host services; `cli.blood` parses typed arguments. `browse.blood` owns directory navigation, filtering, and selection. `browse_tui.blood` handles keys and draws the visible rows using Blood's pinned first-party TUI packages. `picker.blood` runs recursive searches on one scoped worker and ignores superseded results. `open_with.blood` binds the Windows shell chooser. The console is restored before that call, and the browser resumes when Windows returns control.
+| Path | Responsibility |
+| --- | --- |
+| [`src/main.blood`](src/main.blood) | Entry point and host service wiring |
+| [`src/cli/`](src/cli/) | Typed argument parsing, search output, and CLI tests |
+| [`src/browser/`](src/browser/) | Directory navigation, terminal rendering, recursive picker, and browser tests |
+| [`src/search/`](src/search/) | Query matching, entry filters, filesystem traversal, and matching tests |
+| [`src/platform/`](src/platform/) | Windows shell app chooser integration |
+| [`src/benchmark/`](src/benchmark/) | Reproducible filesystem search benchmark |
 
-`query.blood` owns matching and entry filters. `search.blood` walks through `std.sys.Fs` and streams matches and diagnostics to the CLI or benchmark. The walk uses a directory worklist instead of recursive calls; its memory depends on the pending directories and current listing rather than the number of matches. A single very wide directory still requires a full listing. Browsing and search are not snapshots: concurrent changes can affect what they see.
+The recursive picker runs on one scoped worker and ignores superseded results. The console is restored before opening the Windows app chooser, and the browser resumes when Windows returns control.
+
+The search engine walks through `std.sys.Fs` and streams matches and diagnostics. It uses a directory worklist instead of recursive calls; its memory depends on pending directories and the current listing rather than the number of matches. A single very wide directory still requires a full listing. Browsing and search are not snapshots: concurrent changes can affect what they see.
 
 ```powershell
 blood test
