@@ -162,15 +162,25 @@ test "permission failure reports an incomplete search and keeps accessible resul
 
 test "help and version are successful informational commands" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
-        assert run_cli([]) == 0
+        assert run_cli(["--help"]) == 0
         assert run_cli(["search", "--help"]) == 0
         assert run_cli(["browse", "--help"]) == 0
         assert run_cli(["--version"]) == 0
         let output = terminal_paths()?
-        assert output.contains("Usage: bloodhound <COMMAND>")
+        assert output.contains("Usage: hound <COMMAND>")
         assert output.contains("--exclude-dir")
         assert output.contains("--pick-to")
-        assert output.contains("bloodhound 0.1.0")
+        assert output.contains("Bloodhound 0.1.0")
+    }
+}
+
+test "bare hound uses the same arguments as browse in the current folder" {
+    provide { std.sys.Stdio.Capture } {
+        let .Some(.Browse(args)) = parse_command([])? else { assert false; return }
+        assert args.root == "."
+        assert !args.hidden.on
+        assert args.find is .None
+        assert args.pick_to is .None
     }
 }
 

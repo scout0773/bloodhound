@@ -1,7 +1,6 @@
 namespace bloodhound
 
 @derive(cli.Command)
-@cli.Command(name: "bloodhound", version: "bloodhound 0.1.0")
 /// Search and browse local files and directories.
 pub enum Command {
     Search(SearchArgs),
@@ -120,8 +119,8 @@ priv fn run_search(args: SearchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio }
 
 pub fn parse_command(args: Vec<str>) -> Option<Command> needs { std.sys.Stdio } fails { CliExit } {
     try {
-        let words: Vec<str> = if args.is_empty() { ["--help"] } else { args.clone() }
-        .Some(cli.parse<Command>(words)?)
+        let words: Vec<str> = if args.is_empty() { ["browse"] } else { args.clone() }
+        .Some(cli.parse_versioned<Command>("hound", "Bloodhound 0.1.0", words)?)
     } catch {
         cli.Usage { kind, message, code, .. } => {
             if kind is .Error {
@@ -148,7 +147,7 @@ pub struct CliExit { code: u8 }
 pub fn run_search_command(args: SearchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     try { run_search(args)? } catch {
         InvalidArgument { message } => {
-            std.sys.Stdio.eprintln("bloodhound: $message; see 'bloodhound search --help'")
+            std.sys.Stdio.eprintln("bloodhound: $message; see 'hound search --help'")
             2
         },
         std.sys.IoError { kind, path } => {

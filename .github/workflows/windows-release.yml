@@ -1,0 +1,55 @@
+name: Windows release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.23
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'blood-install.ps1'
+          Invoke-WebRequest 'https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.ps1' -OutFile $setup
+          & $setup -Version 0.0.23 -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - name: Check, lint, and test
+        shell: pwsh
+        run: |
+          foreach ($step in @(@('pkg','fetch'), @('check'), @('lint'), @('test','--release'))) {
+            & blood @step
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Package installer and portable ZIP
+        shell: pwsh
+        run: ./packaging/windows/build-release.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bloodhound-Windows-x64
+          path: build/release/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Bloodhound-Windows-x64
+          path: release
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --generate-notes --title "Bloodhound $GITHUB_REF_NAME"

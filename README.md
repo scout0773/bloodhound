@@ -4,7 +4,21 @@
 
 Use `browse` to navigate a project, rank filename matches, preview source or logs, and open a file or hand its path to PowerShell. Use `search` for scripts and pipelines. Both commands scan on demand without a persistent index or network service. Bloodhound reads file contents only when you explicitly request a preview.
 
-## Build and run on Windows
+## Install on Windows
+
+Download **`Bloodhound-<version>-Windows-x64-Setup.exe`** from [GitHub Releases](https://github.com/scout0773/bloodhound/releases) as soon as a release is published. Run the installer, then open a **new terminal**:
+
+```powershell
+hound                              # Browse the current folder
+hound browse 'C:\Work'             # Browse a specific folder
+hound browse --find README .       # Jump straight to recursive find
+hound search --files -e txt notes  # Search from a script or pipeline
+hound --help
+```
+
+The installer needs no administrator rights. By default it adds `hound` to your user `PATH` and creates **Bloodhound** shortcuts in the Start Menu and on the desktop. You can turn off the desktop shortcut in Setup. Clicking either shortcut opens Bloodhound in your Windows console host, starting in Documents. Remove it through **Settings → Apps → Installed apps**. If you prefer no installation, extract the portable ZIP and double-click `hound.exe` or run it from an existing terminal. The packaged executable does not require the Blood developer toolchain.
+
+## Build from source
 
 Use Windows 11 x86-64, PowerShell, [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), and the native toolchain from the [Blood Windows guide](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md): Clang 16 or newer, `lld-link`, MSVC C++ tools, and the Windows SDK. Blood's Windows support is experimental; this milestone was verified with LLVM 23.1.7. The manifest pins the Blood version.
 
@@ -13,17 +27,17 @@ From the checkout root:
 ```powershell
 blood --version
 blood pkg fetch
-blood build -o build/bloodhound.exe
-.\build\bloodhound.exe --help
-.\build\bloodhound.exe browse .
-.\build\bloodhound.exe search --files --extension blood --exclude-dir build .blood .
+blood build -o build/hound.exe
+.\build\hound.exe --help
+.\build\hound.exe
+.\build\hound.exe search --files --extension blood --exclude-dir build .blood .
 ```
 
 ## Browse interactively
 
 ```powershell
-.\build\bloodhound.exe browse 'C:\Work'
-.\build\bloodhound.exe browse --find README .
+hound browse 'C:\Work'
+hound browse --find README .
 ```
 
 The browser starts in the current directory if you omit the path. Folders appear first, and filtering searches the current directory's names as you type. The starting directory is not a sandbox; you can navigate to its parent.
@@ -50,12 +64,12 @@ Picking prints the absolute path after the browser restores the terminal. For sh
 
 **Preview:** `v` shows file size, UTC modification time, and up to the first 32 KiB (plus up to three bytes to finish a UTF-8 character) or 240 lines. Long lines are clipped and terminal control characters are escaped before display. Binary and non-UTF-8 files show a message. Use arrows, `j`/`k`, or page keys to scroll, `Enter` for file actions, and `Esc` to go back. Preview is read-only and does not follow a link at the selected file.
 
-For example, to pick a directory and change to it in the current PowerShell session, run this from the checkout root:
+For example, to pick a directory and change to it in the current PowerShell session:
 
 ```powershell
 $selection = Join-Path ([IO.Path]::GetTempPath()) "bloodhound-$([guid]::NewGuid()).txt"
 try {
-    .\build\bloodhound.exe browse --pick-to $selection .
+    hound browse --pick-to $selection .
     if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $selection)) {
         $picked = Get-Content -LiteralPath $selection -Raw -Encoding UTF8
         $directory = $picked.TrimEnd("`n")
@@ -71,23 +85,23 @@ try {
 ## Search from the command line
 
 ```text
-bloodhound search [OPTIONS] QUERY [ROOT]
+hound search [OPTIONS] QUERY [ROOT]
 ```
 
 `ROOT` defaults to the current directory. The default query is a literal substring of a filename or directory name, ignoring ASCII case. `--full-path` searches the absolute path instead and accepts `/` or `\` in the query on Windows. Non-ASCII characters are matched literally. `--fuzzy` matches characters in order with gaps; it doesn't score or rank results.
 
 ```powershell
 # Names containing "report" under a specified root
-.\build\bloodhound.exe search report 'C:\Work'
+hound search report 'C:\Work'
 
 # An exact, case-sensitive filename
-.\build\bloodhound.exe search --exact --case-sensitive README.md .
+hound search --exact --case-sensitive README.md .
 
 # Files beneath paths containing "src/", with either extension
-.\build\bloodhound.exe search -p --files -e blood -e md 'src/' 'C:\Work'
+hound search -p --files -e blood -e md 'src/' 'C:\Work'
 
 # Prune directories by name, skip logs, and stop after 20 matches
-.\build\bloodhound.exe search --exclude-dir node_modules --exclude-dir build `
+hound search --exclude-dir node_modules --exclude-dir build `
     --exclude-extension log --max-depth 4 --limit 20 config .
 ```
 
@@ -108,6 +122,7 @@ bloodhound search [OPTIONS] QUERY [ROOT]
 | [`src/search/`](src/search/) | Query matching, entry filters, filesystem traversal, and matching tests |
 | [`src/platform/`](src/platform/) | Windows file association discovery and app invocation |
 | [`src/benchmark/`](src/benchmark/) | Reproducible filesystem search benchmark |
+| [`packaging/windows/`](packaging/windows/) | Per-user installer and release packaging |
 
 The recursive picker runs on one scoped worker and ignores superseded results. The app picker queries Windows Shell associations on demand and invokes the exact registered handler the user selects. The browser keeps its state and remains in the terminal.
 
@@ -119,6 +134,10 @@ blood test --release
 blood check
 blood lint
 ```
+
+### Package a Windows release
+
+With Inno Setup 6 installed, run `.\packaging\windows\build-release.ps1` from the checkout root. Pass `-InnoCompiler 'C:\path\to\ISCC.exe'` if necessary. The installer, portable ZIP, and SHA-256 hashes appear in `build/release/`. The [Windows release workflow](.github/workflows/windows-release.yml) builds and tests the package. A version tag matching `package.blood` creates a **draft** GitHub Release; a maintainer reviews and publishes it. The current artifacts are unsigned.
 
 ## Benchmark
 
