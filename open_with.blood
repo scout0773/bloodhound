@@ -1,0 +1,68 @@
+namespace bloodhound
+
+pub enum OpenWithResult {
+    Opened,
+    Cancelled,
+    Failed { message: str },
+}
+
+pub service FileOpener {
+    fn choose(path: str) -> OpenWithResult
+}
+
+// OPENASINFO on Windows x86-64: two pointers followed by OPEN_AS_INFO_FLAGS.
+@repr(C)
+@derive(Copy)
+priv struct WinOpenAsInfo {
+    file: u64,
+    class_name: u64,
+    flags: u32,
+}
+
+@target(os: "windows")
+priv extern service WinFileOpener {
+    fn initialize(reserved: u64, flags: u32) -> i32 = "CoInitializeEx"
+    fn uninitialize() = "CoUninitialize"
+    fn allocate(size: u64) -> u64 = "CoTaskMemAlloc"
+    fn free(address: u64) = "CoTaskMemFree"
+    fn copy(address: u64, @ptr source: [u16], size: u64) -> u64 = "memcpy"
+    fn dialog(owner: u64, info: WinOpenAsInfo) -> i32 = "SHOpenWithDialog"
+}
+
+pub layer FileOpener.Windows: FileOpener needs { WinFileOpener } {
+    fn choose(path: str) -> OpenWithResult {
+        if std.os.target() is .Windows {
+            let wide = try {
+                std.path.OsPath.from_str(path).to_win32_wide()?
+            } catch {
+                std.Malformed { .. } => return .Failed("the path cannot be represented as a Windows filename"),
+            }
+            // COINIT_APARTMENTTHREADED; both S_OK and S_FALSE require CoUninitialize.
+            let initialized = WinFileOpener.initialize(0, 2)
+            if initialized < 0 { return .Failed("could not initialize the Windows application chooser ($initialized)") }
+            defer WinFileOpener.uninitialize()
+            let size = wide.len() * 2
+            let address = WinFileOpener.allocate(size)
+            if address == 0 { return .Failed("could not allocate the Windows filename buffer") }
+            defer WinFileOpener.free(address)
+            let _ = WinFileOpener.copy(address, wide, size)
+            // OAIF_EXEC: Windows opens the file only after an app is chosen. NULL class uses its extension.
+            let code = WinFileOpener.dialog(0, WinOpenAsInfo { file: address, class_name: 0, flags: 4 })
+            if code >= 0 { return .Opened }
+            if code.to_u32() == 0x800704C7 { return .Cancelled }
+            return .Failed("Windows could not open the application chooser ($code)")
+        }
+        .Failed("Open with is available on Windows only")
+    }
+}
+
+pub layer FileOpener.Unsupported: FileOpener {
+    fn choose(_path: str) -> OpenWithResult { .Failed("Open with is available on Windows only") }
+}
+
+// Keep native launchers and shell links out of the document chooser. Source files are allowed.
+priv fn can_open_document(path: str) -> bool {
+    let .Some(ext) = std.path.extension_view_in(std.path.host_flavor(), path) else { return true }
+    let launchers: Vec<str> = ["exe", "com", "lnk", "url", "website", "msi", "msp", "scr", "pif", "scf", "cpl"]
+    !contains_folded(launchers, ext)
+}

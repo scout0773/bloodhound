@@ -18,9 +18,10 @@ pub struct SearchStats {
     unrepresentable_names: u64 = 0,
 }
 
-pub service SearchSink {
+pub shareable service SearchSink {
     fn emit(path: str) fails { std.sys.IoError }
     fn report(path: str, detail: str)
+    fn cancelled() -> bool { false }
 }
 
 priv struct Directory {
@@ -45,6 +46,7 @@ pub fn search(root: str, query: Query, options: SearchOptions) -> SearchStats
     let flavor = std.path.host_flavor()
     let pending: Vec<Directory> = [Directory { path: resolved, depth: 0 }]
     loop {
+        if SearchSink.cancelled() { return stats }
         let .Ok(directory) = try pending.pop() else { break }
         let listing = try {
             std.sys.Fs.list_lossless(directory.path)?
@@ -62,7 +64,10 @@ pub fn search(root: str, query: Query, options: SearchOptions) -> SearchStats
         }
         stats.directories_listed += 1
         let depth = directory.depth + 1
+        let checked: u64 = 0
         for entry in listing.entries {
+            if checked % 64 == 0 && SearchSink.cancelled() { return stats }
+            checked += 1
             let is_dir = entry.kind is .Dir
             if is_dir { stats.directories_examined += 1 }
             if entry.kind is .File { stats.files_examined += 1 }

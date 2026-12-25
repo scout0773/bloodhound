@@ -87,7 +87,7 @@ test "terminal keyboard flow filters and picks from the drawn listing" {
     provide { std.sys.MemFs } {
         browser_fixture()?
         let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
-        let app = tui.TestApp.new<u8>(80, 10)
+        let app = tui.TestApp.new<PickerUpdate>(80, 10)
         app.draw { mut v => draw_browser(mut screen, mut v) }
         assert app.contains("BLOODHOUND")
         assert app.contains("README.md")
@@ -100,7 +100,10 @@ test "terminal keyboard flow filters and picks from the drawn listing" {
         assert !app.contains("build")
         assert !app.contains("src")
         assert press(mut screen, terminal.KEY_ENTER) is .Redraw
-        assert press(mut screen, terminal.KEY_ENTER) is .Quit
+        assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+        app.draw { mut v => draw_browser(mut screen, mut v) }
+        assert app.contains("Open with")
+        assert press(mut screen, 'p') is .Quit
         let result = screen.picked ?? ""
         assert std.text.replace_ascii_byte(result, '\\', '/') == "/workspace/README.md"
     }
@@ -137,5 +140,72 @@ test "path handoff writes one line and refuses to overwrite an existing file" {
         let .Err(error) = try write_pick("different", target) else { assert false; return }
         assert error.kind is .Exists
         assert std.sys.Fs.read_text(target)? == "$picked\n"
+    }
+}
+
+test "recursive picker discards stale results and reveals a nested file" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        assert press(mut screen, 'f') is .Redraw
+        assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+        assert screen.request is .None
+        assert press(mut screen, 'm') is .Redraw
+        assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+        let .Some(request) = std.mem.take(mut screen.request) else { assert false; return }
+        assert request.term == "m"
+        assert request.root == "/workspace"
+        let stale = PickerUpdate.Done { id: request.id - 1, paths: ["/outdated"], stats: SearchStats {} }
+        assert Picker.update(mut screen.picker, move stale) is .None
+        assert screen.picker.results.is_empty()
+        let update = PickerUpdate.Done { id: request.id, paths: ["/workspace/src/Main.blood"], stats: SearchStats { matches: 1 } }
+        assert Picker.update(mut screen.picker, move update) is .Redraw
+        assert press(mut screen, 'g') is .Redraw
+        assert !screen.picker.active
+        assert screen.browser.directory.path.ends_with("src")
+        assert listed_name(screen.browser, screen.browser.selected) == "Main.blood"
+    }
+}
+
+test "leaving a recursive search invalidates its pending result" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        assert press(mut screen, 'f') is .Redraw
+        assert press(mut screen, 'n') is .Redraw
+        assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+        let id = screen.picker.id
+        assert press(mut screen, terminal.KEY_ESCAPE) is .Redraw
+        assert !screen.picker.active
+        assert screen.picker.id != id
+        assert Picker.update(mut screen.picker, .Failed { id, reason: "old" }) is .None
+    }
+}
+
+priv layer TestOpener: FileOpener {
+    fn choose(path: str) -> OpenWithResult {
+        if path.ends_with("README.md") { .Cancelled } else { .Failed("test handler refused the file") }
+    }
+}
+
+test "opening is explicit and rechecks stale files and executable extensions" {
+    provide { std.sys.MemFs, TestOpener } {
+        browser_fixture()?
+        std.sys.write_text("/workspace/Run.EXE", "")?
+        assert open_selected("/workspace/README.md") == "No application selected"
+        assert open_selected("/workspace/.env") == "test handler refused the file"
+        assert open_selected("/workspace/Run.EXE") == "Selection is no longer an openable file"
+        assert !can_open_document("/workspace/shortcut.LNK")
+        assert can_open_document("/workspace/script.ps1")
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        Browser.set_filter(mut screen.browser, "README.md")
+        assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+        assert screen.open_with is .None
+        if std.os.target() is .Windows {
+            assert press(mut screen, 'o') is .Quit
+            assert (screen.open_with ?? "").ends_with("README.md")
+        }
+        std.sys.Fs.remove("/workspace/README.md")?
+        assert open_selected("/workspace/README.md") == std.sys.IoKind.message(.NotFound)
     }
 }

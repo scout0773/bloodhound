@@ -1,0 +1,117 @@
+namespace bloodhound
+
+priv const PICKER_LIMIT: u64 = 200
+
+priv struct PickerRequest {
+    id: u64,
+    root: str,
+    term: str,
+    hidden: bool,
+}
+
+priv enum PickerUpdate {
+    Done { id: u64, paths: Vec<str>, stats: SearchStats },
+    Failed { id: u64, reason: str },
+}
+
+priv struct Picker {
+    active: bool = false,
+    editing: bool = false,
+    id: u64 = 0,
+    term: str = "",
+    results: Vec<str> = [],
+    selected: u64 = 0,
+    searching: bool = false,
+    notice: str = "",
+}
+
+pub fn Picker.focus(mut p: Picker, root: str, hidden: bool) -> Option<PickerRequest> {
+    if p.term.trim().is_empty() {
+        p.notice = "Enter at least one character"
+        return .None
+    }
+    p.id += 1
+    p.editing = false
+    p.searching = true
+    p.results.clear()
+    p.selected = 0
+    p.notice = "Searching…"
+    .Some(PickerRequest { id: p.id, root: root.clone(), term: p.term.clone(), hidden })
+}
+
+pub fn Picker.leave(mut p: Picker) {
+    p = Picker { id: p.id + 1 }
+}
+
+pub fn Picker.update(mut p: Picker, move update: PickerUpdate) -> tui.Action {
+    if !p.active { return .None }
+    match move update {
+        .Done { id, paths, stats } => {
+            if id != p.id { return .None }
+            p.results = move paths
+            p.searching = false
+            let capped: str = if stats.limit_reached { " (first $PICKER_LIMIT; refine query for more)" } else { "" }
+            let skipped = stats.unreadable_dirs + stats.unrepresentable_names
+            let partial: str = if skipped > 0 { " · $skipped unreadable directories or names" } else { "" }
+            p.notice = "${stats.matches} matches | ${stats.files_examined} files examined$capped$partial"
+        },
+        .Failed { id, reason } => {
+            if id != p.id { return .None }
+            p.searching = false
+            p.notice = "Search failed: $reason"
+        },
+    }
+    .Redraw
+}
+
+priv fn send_update(outbox: std.sync.Sink<PickerUpdate>, waker: terminal.Waker, move update: PickerUpdate)
+    -> bool needs { terminal.TermWakeSys } {
+    if outbox.send(move update).is_err() { return false }
+    let _ = terminal.Waker.wake(waker)
+    true
+}
+
+priv layer PickerSink(
+    move results: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move generation: std.sync.Shared<std.sync.Atomic<u64>>, move id: u64,
+): SearchSink {
+    fn emit(path: str) {
+        std.sync.Shared.with_mutex(results) { mut paths => paths.push(path.clone()) }
+    }
+
+    // The interactive footer reports a count rather than printing through the alternate screen.
+    fn report(_path: str, _detail: str) {}
+
+    fn cancelled() -> bool { picker_generation(generation) != id }
+}
+
+priv fn picker_generation(generation: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(generation) { value => value.load(.Acquire) }
+}
+
+priv fn picker_worker(requests: std.sync.Channel<PickerRequest>, outbox: std.sync.Channel<PickerUpdate>,
+    generation: std.sync.Shared<std.sync.Atomic<u64>>, waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys } {
+    let sink = outbox.sink()
+    defer std.sync.Sink.release(move sink)
+    loop {
+        let .Ok(request) = try requests.recv() else { break }
+        let id = request.id
+        if id != picker_generation(generation) { continue }
+        let query = Query { text: request.term, kind: .Files }
+        let options = SearchOptions { limit: PICKER_LIMIT, hidden: request.hidden, excluded_dirs: [".git"] }
+        let paths = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move paths)
+        let update: PickerUpdate = try {
+            let worker_paths = std.sync.Shared.share(paths)
+            let worker_generation = std.sync.Shared.share(generation)
+            let stats = provide { PickerSink(move worker_paths, move worker_generation, id) } {
+                search(request.root, query, options)?
+            }
+            let found = std.sync.Shared.with_mutex(paths) { mut values => std.mem.take(mut values) }
+            .Done { id, paths: found, stats }
+        } catch {
+            std.sys.IoError { kind, .. } => .Failed { id, reason: std.sys.IoKind.message(kind) },
+        }
+        if id == picker_generation(generation) && !send_update(sink, waker, move update) { break }
+    }
+}

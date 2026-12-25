@@ -2,7 +2,18 @@ namespace bloodhound
 
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.os.ExitCleanup,
-        terminal.HostSys, terminal.TermWakeCtlSys, BrowseSession.Terminal } {
-        dispatch_cli(std.os.args())
+        std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let command = try { parse_command(std.os.args())? } catch { CliExit { code } => return code }
+        match move command {
+            .None => 0,
+            .Some(.Search(args)) => run_search_command(args),
+            .Some(.Browse(args)) => {
+                if std.os.target() is .Windows {
+                    provide { WinFileOpener, FileOpener.Windows } { run_browse_command(args) }
+                } else {
+                    provide { FileOpener.Unsupported } { run_browse_command(args) }
+                }
+            },
+        }
     }
 }
