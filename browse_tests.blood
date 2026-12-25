@@ -1,0 +1,141 @@
+namespace bloodhound
+
+priv fn browser_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/workspace/src")?
+    std.sys.Fs.make_dir_all("/workspace/build")?
+    std.sys.write_text("/workspace/README.md", "")?
+    std.sys.write_text("/workspace/.env", "synthetic")?
+    std.sys.write_text("/workspace/src/Main.blood", "")?
+    std.sys.Fs.symlink("/workspace", "/workspace/src/cycle")?
+}
+
+priv fn listed_name(b: Browser, row: u64) -> str {
+    b.directory.entries[b.visible[row]].name.clone()
+}
+
+test "browser sorts directories first and filters names without following links" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let b = Browser.open("/workspace", false)?
+        assert b.visible.len() == 3
+        assert listed_name(b, 0) == "build"
+        assert listed_name(b, 1) == "src"
+        assert listed_name(b, 2) == "README.md"
+        Browser.set_filter(mut b, "readme")
+        assert b.visible.len() == 1
+        assert listed_name(b, b.selected) == "README.md"
+        Browser.set_filter(mut b, "")
+        Browser.toggle_hidden(mut b)
+        assert b.visible.len() == 4
+        assert listed_name(b, 2) == ".env"
+        Browser.down(mut b, 1)
+        assert Browser.activate(mut b, false) is .None
+        assert b.directory.path.ends_with("src")
+        assert b.visible.len() == 1
+        assert listed_name(b, 0) == "Main.blood"
+    }
+}
+
+test "browser selects absolute paths, restores parent focus and reports stale entries" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let b = Browser.open("/workspace", false)?
+        Browser.down(mut b, 1)
+        let dir = Browser.activate(mut b, true) ?? ""
+        assert std.text.replace_ascii_byte(dir, '\\', '/') == "/workspace/src"
+        assert Browser.activate(mut b, false) is .None
+        let file = Browser.activate(mut b, false) ?? ""
+        assert std.text.replace_ascii_byte(file, '\\', '/') == "/workspace/src/Main.blood"
+        std.sys.Fs.remove("/workspace/src/Main.blood")?
+        assert Browser.activate(mut b, false) is .None
+        assert !b.status.is_empty()
+        Browser.refresh(mut b)
+        assert b.visible.is_empty()
+        Browser.down(mut b, std.u64.MAX)
+        assert b.selected == 0
+        Browser.parent(mut b)
+        assert listed_name(b, b.selected) == "src"
+        Browser.up(mut b, std.u64.MAX)
+        assert b.selected == 0
+    }
+}
+
+priv layer BlockBuildDirectory: std.sys.Fs needs { std.sys.Fs } {
+    fn list_lossless(path: str) -> std.os.DirListing fails { std.sys.IoError } {
+        if path.ends_with("build") { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.list_lossless(path)?
+    }
+    ..
+}
+
+test "browser stays in the current directory when navigation fails" {
+    provide { std.sys.MemFs, BlockBuildDirectory } {
+        browser_fixture()?
+        let b = Browser.open("/workspace", false)?
+        assert Browser.activate(mut b, false) is .None
+        assert b.directory.path.ends_with("workspace")
+        assert listed_name(b, b.selected) == "build"
+        assert b.status == std.sys.IoKind.message(std.sys.io_of(std.os.EACCES, "").kind)
+    }
+}
+
+priv fn press(mut screen: BrowseScreen, code: u32) -> tui.Action needs { std.sys.Fs } {
+    browse_event(mut screen, .Key { code, mods: 0, kind: terminal.KEY_PRESS }, b"")
+}
+
+test "terminal keyboard flow filters and picks from the drawn listing" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        let app = tui.TestApp.new<u8>(80, 10)
+        app.draw { mut v => draw_browser(mut screen, mut v) }
+        assert app.contains("BLOODHOUND")
+        assert app.contains("README.md")
+        assert !app.contains(".env")
+        assert press(mut screen, '/') is .Redraw
+        assert press(mut screen, 'r') is .Redraw
+        assert press(mut screen, 'e') is .Redraw
+        app.draw { mut v => draw_browser(mut screen, mut v) }
+        assert app.contains("README.md")
+        assert !app.contains("build")
+        assert !app.contains("src")
+        assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+        assert press(mut screen, terminal.KEY_ENTER) is .Quit
+        let result = screen.picked ?? ""
+        assert std.text.replace_ascii_byte(result, '\\', '/') == "/workspace/README.md"
+    }
+}
+
+test "terminal filter handles Unicode edit and refuses control characters" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        assert press(mut screen, '/') is .Redraw
+        let paste = b"e\xcc\x81\n\x1bq"
+        let event = terminal.Event.Paste(std.bytes.Span { off: 0, len: paste.len().to_u32() })
+        assert browse_event(mut screen, event, paste) is .Redraw
+        assert screen.browser.filter == "e\u{301}q"
+        assert press(mut screen, terminal.KEY_BACKSPACE) is .Redraw
+        assert press(mut screen, terminal.KEY_BACKSPACE) is .Redraw
+        assert screen.browser.filter.is_empty()
+        assert press(mut screen, terminal.KEY_ESCAPE) is .Redraw
+        assert !screen.editing
+        assert press(mut screen, 'q') is .Quit
+        assert screen.picked is .None
+        assert !terminal.has_term_hazard(display_path("unsafe\x1b\nname"))
+    }
+}
+
+test "path handoff writes one line and refuses to overwrite an existing file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bloodhound-pick-test")?
+        defer temp.close_quiet()
+        let target = temp.join("selection.txt")?
+        let picked = temp.join("A file.txt")?
+        write_pick(picked, target)?
+        assert std.sys.Fs.read_text(target)? == "$picked\n"
+        let .Err(error) = try write_pick("different", target) else { assert false; return }
+        assert error.kind is .Exists
+        assert std.sys.Fs.read_text(target)? == "$picked\n"
+    }
+}

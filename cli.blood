@@ -2,9 +2,21 @@ namespace bloodhound
 
 @derive(cli.Command)
 @cli.Command(name: "bloodhound", version: "bloodhound 0.1.0")
-/// Search local files and directories.
+/// Search and browse local files and directories.
 priv enum Command {
     Search(SearchArgs),
+    Browse(BrowseArgs),
+}
+
+@derive(cli.Command)
+/// Open the keyboard-driven file browser.
+priv struct BrowseArgs {
+    @cli.Command(short: "H", help: "Include hidden and dot-prefixed entries initially")
+    hidden: cli.Toggle,
+    @cli.Command(value_name: "FILE", help: "Write a picked path to a new file instead of printing it")
+    pick_to: Option<str>,
+    @cli.Command(positional: true, value_name: "ROOT", default: ".")
+    root: str,
 }
 
 @derive(cli.Command)
@@ -104,11 +116,18 @@ priv fn run_search(args: SearchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     0
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, BrowseSession } {
     try {
         let words: Vec<str> = if args.is_empty() { ["--help"] } else { args.clone() }
         match cli.parse<Command>(words)? {
             .Search(options) => run_search(options)?,
+            .Browse(options) => {
+                if options.root.is_empty() { fail InvalidArgument { message: "root must not be empty" } }
+                if options.pick_to is .Some(file) && file.is_empty() {
+                    fail InvalidArgument { message: "--pick-to requires a file path" }
+                }
+                BrowseSession.run(options.root, options.hidden.on, options.pick_to)?
+            },
         }
     } catch {
         cli.Usage { kind, message, code, .. } => {

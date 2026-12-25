@@ -1,7 +1,8 @@
 namespace bloodhound
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
-        run_cli(std.os.args())
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.os.ExitCleanup,
+        terminal.HostSys, terminal.TermWakeCtlSys, BrowseSession.Terminal } {
+        dispatch_cli(std.os.args())
     }
 }

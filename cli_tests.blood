@@ -1,5 +1,13 @@
 namespace bloodhound
 
+priv layer UnavailableBrowser: BrowseSession {
+    fn run(_root: str, _hidden: bool, _pick_to: Option<str>) -> u8 { 1 }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    provide { UnavailableBrowser } { dispatch_cli(args) }
+}
+
 priv fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/tree/nested/deep")?
     std.sys.Fs.make_dir_all("/tree/excluded")?
@@ -155,10 +163,12 @@ test "help and version are successful informational commands" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         assert run_cli([]) == 0
         assert run_cli(["search", "--help"]) == 0
+        assert run_cli(["browse", "--help"]) == 0
         assert run_cli(["--version"]) == 0
         let output = terminal_paths()?
         assert output.contains("Usage: bloodhound <COMMAND>")
         assert output.contains("--exclude-dir")
+        assert output.contains("--pick-to")
         assert output.contains("bloodhound 0.1.0")
     }
 }

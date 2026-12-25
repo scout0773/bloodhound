@@ -1,0 +1,207 @@
+namespace bloodhound
+
+priv const MAX_FILTER_BYTES: u64 = 1024
+
+pub service BrowseSession {
+    fn run(root: str, hidden: bool, pick_to: Option<str>) -> u8 fails { std.sys.IoError }
+}
+
+pub layer BrowseSession.Terminal: BrowseSession needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+} {
+    fn run(root: str, hidden: bool, pick_to: Option<str>) -> u8 fails { std.sys.IoError } {
+        run_browser(root, hidden, pick_to)?
+    }
+}
+
+priv struct BrowseScreen {
+    browser: Browser,
+    editing: bool = false,
+    first: u64 = 0,
+    rows: u64 = 1,
+    picked: Option<str> = .None,
+}
+
+priv fn display_path(text: str) -> str {
+    if terminal.has_term_hazard(text) { terminal.sanitize_visible(text) } else { text.clone() }
+}
+
+priv fn draw_browser(mut screen: BrowseScreen, mut v: tui.View<u8>) {
+    if v.rows < 7 || v.cols < 24 {
+        v.text("Enlarge terminal | q: quit", .{})
+        return
+    }
+    screen.rows = v.rows.to_u64() - 5
+    let b: view Browser = screen.browser
+    let total = b.visible.len()
+    let last_start = if total > screen.rows { total - screen.rows } else { 0 }
+    let first = std.num.min(screen.first, last_start)
+    if b.selected < first { first = b.selected }
+    if b.selected >= first + screen.rows { first = b.selected - screen.rows + 1 }
+    screen.first = first
+
+    let selected = if total > 0 { b.selected + 1 } else { 0 }
+    let path = display_path(b.directory.path)
+    let filter = if b.filter.is_empty() && !screen.editing { "/  Filter names" } else { "/  ${display_path(b.filter)}" }
+    let keys: str = if screen.editing { "Type to filter  Enter apply  Esc clear" } else if v.cols < 75 {
+        "↑↓ Move  / Filter  p Pick  q Quit"
+    } else { "↑↓ Move  Enter open/pick  ← Parent  / Filter  p Pick  . Hidden  r Refresh  q Quit" }
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.text(" BLOODHOUND  /  Browse", .{ width: .Fill, bold: true })
+        v.text(" $path", .{ width: .Fill, cut: .Left, dim: true })
+        v.text(" $filter", .{ width: .Fill, bold: screen.editing, dim: !screen.editing })
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            for row in first..std.num.min(total, first + screen.rows) {
+                let entry = b.directory.entries[b.visible[row]]
+                let mark: str = if row == b.selected { ">" } else { " " }
+                let kind: str = if entry.kind is .Dir { "dir " } else { "    " }
+                v.text("$mark $kind ${display_path(entry.name)}", .{
+                    width: .Fill, reverse: row == b.selected, bold: entry.kind is .Dir,
+                })
+            }
+            if total == 0 {
+                let empty: str = if b.filter.is_empty() { " No visible entries" } else { " No matching names" }
+                v.text(empty, .{ width: .Fill, dim: true })
+            }
+        }
+        let hidden: str = if b.hidden { "hidden shown" } else { "hidden off" }
+        let notice: str = if !b.status.is_empty() { "  |  ${b.status}" } else if b.directory.skipped_names > 0 {
+            "  |  ${b.directory.skipped_names} names skipped (not UTF-8)"
+        } else { "" }
+        v.text(" $selected/$total  ·  $hidden$notice", .{ width: .Fill, bold: true })
+        v.text(" $keys", .{ width: .Fill, dim: true })
+    }
+}
+
+priv fn append_filter(mut b: Browser, text: str) {
+    let next = b.filter.clone()
+    for c in text.chars() {
+        if terminal.is_term_hazard(c) { continue }
+        let scalar = std.text.from_scalar(c)
+        if next.len() + scalar.len() > MAX_FILTER_BYTES { break }
+        next.push(scalar)
+    }
+    Browser.set_filter(mut b, move next)
+}
+
+priv fn key_is(ev: terminal.Event, code: u32) -> bool {
+    tui.matches_chord(tui.chord(code, 0), ev)
+}
+
+priv fn filter_key(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) -> tui.Action {
+    if key_is(ev, terminal.KEY_ENTER) {
+        screen.editing = false
+    } else if key_is(ev, terminal.KEY_ESCAPE) {
+        Browser.set_filter(mut screen.browser, "")
+        screen.editing = false
+    } else if key_is(ev, terminal.KEY_BACKSPACE) {
+        let filter = screen.browser.filter
+        if !filter.is_empty() {
+            let end = std.text.prev_grapheme(filter, filter.len())
+            let next = filter[..end].clone()
+            Browser.set_filter(mut screen.browser, move next)
+        }
+    } else if ev is .Paste(span) {
+        let start = span.off.to_u64()
+        let end = start + span.len.to_u64()
+        if end <= input.len() {
+            let text = std.text.from_utf8_lossy(input[start..std.num.min(end, start + MAX_FILTER_BYTES)])
+            append_filter(mut screen.browser, text)
+        }
+    } else if ev is .Key { code, kind, mods, .. } {
+        if kind != terminal.KEY_RELEASE && (mods == 0 || mods == terminal.MOD_SHIFT) &&
+            code <= 0x10FFFF && !terminal.is_term_hazard(code) {
+            append_filter(mut screen.browser, std.text.from_scalar(code))
+        } else { return .None }
+    } else { return .None }
+    .Redraw
+}
+
+priv fn browse_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) -> tui.Action needs { std.sys.Fs } {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return .Quit }
+    if screen.editing { return filter_key(mut screen, ev, input) }
+    if key_is(ev, 'q') { return .Quit }
+    if key_is(ev, terminal.KEY_ESCAPE) {
+        if screen.browser.filter.is_empty() { return .Quit }
+        Browser.set_filter(mut screen.browser, "")
+    } else if key_is(ev, '/') {
+        screen.editing = true
+    } else if key_is(ev, terminal.KEY_UP) || key_is(ev, 'k') {
+        Browser.up(mut screen.browser, 1)
+    } else if key_is(ev, terminal.KEY_DOWN) || key_is(ev, 'j') {
+        Browser.down(mut screen.browser, 1)
+    } else if key_is(ev, terminal.KEY_PAGE_UP) || key_is(ev, terminal.KEY_HOME) {
+        Browser.up(mut screen.browser, if key_is(ev, terminal.KEY_HOME) { std.u64.MAX } else { screen.rows })
+    } else if key_is(ev, terminal.KEY_PAGE_DOWN) || key_is(ev, terminal.KEY_END) {
+        Browser.down(mut screen.browser, if key_is(ev, terminal.KEY_END) { std.u64.MAX } else { screen.rows })
+    } else if key_is(ev, terminal.KEY_BACKSPACE) || key_is(ev, terminal.KEY_LEFT) || key_is(ev, 'h') {
+        Browser.parent(mut screen.browser)
+    } else if key_is(ev, 'r') {
+        Browser.refresh(mut screen.browser)
+    } else if key_is(ev, '.') {
+        Browser.toggle_hidden(mut screen.browser)
+    } else if key_is(ev, terminal.KEY_ENTER) || key_is(ev, 'p') {
+        if Browser.activate(mut screen.browser, key_is(ev, 'p')) is .Some(path) {
+            if terminal.has_term_hazard(path) {
+                screen.browser.status = "Path contains terminal control characters; cannot print it"
+            } else {
+                screen.picked = .Some(path)
+                return .Quit
+            }
+        }
+    } else { return .None }
+    .Redraw
+}
+
+// Stage under the requested output directory and publish without replacing any existing file.
+priv fn write_pick(path: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), target) ?? "."
+    let base: str = if parent.is_empty() { "." } else { parent }
+    let temp = std.test.TempDir.new_in(base, "bloodhound-pick")?
+    try {
+        let staged = temp.join("selection.txt")?
+        std.sys.write_text(staged, "$path\n")?
+        let _ = std.sys.Fs.copy_file_with(staged, target, .{ overwrite: .FailIfExists })?
+    } catch {
+        e => {
+            temp.close_quiet()
+            fail e
+        },
+    }
+    temp.close()?
+}
+
+priv fn run_browser(root: str, hidden: bool, pick_to: Option<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+} fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("bloodhound: browse requires an interactive terminal; use search when piping results")
+        return 1
+    }
+    let screen = BrowseScreen { browser: Browser.open(root, hidden)? }
+    let status = {
+        let config = tui.RunConfig { mouse: false, kitty: false, probes: false }
+        let rt = tui.Runtime.new<u8>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        if !wake.is_open() {
+            let code = wake.status()
+            fail std.sys.io_of(if code < 0 { -code } else { code }, "terminal wake channel")
+        }
+        let inbox = std.sync.Channel.new<u8>(1)
+        defer std.sync.Channel.release(inbox)
+        tui.run(mut rt, mut screen, config, wake, inbox,
+            { mut s, mut v => draw_browser(mut s, mut v) },
+            { _, move _ => .None },
+            { mut s, ev, input => browse_event(mut s, ev, input) },
+        )
+    }
+    if status != 0 {
+        std.sys.Stdio.eprintln("bloodhound: terminal session failed (status $status)")
+        return 1
+    }
+    if screen.picked is .Some(path) {
+        if pick_to is .Some(target) { write_pick(path, target)? } else { std.sys.Stdio.write_out("$path\n")? }
+    }
+    0
+}

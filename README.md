@@ -2,7 +2,7 @@
 
 Bloodhound is a local-first search engine written in [Blood](https://blood-lang.org/). Its goal is to find local files, content, and developer information quickly with low memory use and no network service.
 
-The first release milestone is a Windows x86-64 CLI that searches files and directories by name or absolute path. It reads directory entries on demand. There is no persistent index, content search, background process, or application dependency beyond Blood's standard library.
+Bloodhound currently runs on Windows x86-64. `search` is a scriptable filesystem search, and `browse` is a keyboard-first terminal explorer. Both read directory entries on demand. They don't index the drive, read file contents, or send paths over the network.
 
 ## Build and run on Windows
 
@@ -12,13 +12,53 @@ From the checkout root:
 
 ```powershell
 blood --version
+blood pkg fetch
 blood build -o build/bloodhound.exe
 .\build\bloodhound.exe --help
-.\build\bloodhound.exe search --help
+.\build\bloodhound.exe browse .
 .\build\bloodhound.exe search --files --extension blood --exclude-dir build .blood .
 ```
 
-## Usage
+## Browse interactively
+
+```powershell
+.\build\bloodhound.exe browse 'C:\Work'
+```
+
+The browser starts in the current directory if you omit the path. Folders appear first, and filtering searches the current directory's names as you type. The starting directory is not a sandbox; you can navigate to its parent.
+
+| Key | Action |
+| --- | --- |
+| `↑` / `↓` or `k` / `j` | Move the selection |
+| `Page Up` / `Page Down`, `Home` / `End` | Jump through the listing |
+| `Enter` | Enter a directory or pick a file |
+| `←`, `Backspace`, or `h` | Go to the parent directory |
+| `/` | Filter names; `Enter` applies, `Esc` clears |
+| `p` | Pick the selected file or directory |
+| `.` / `r` | Toggle hidden entries / refresh the listing |
+| `q` / `Ctrl+C` | Exit without picking a path |
+
+Picking prints the absolute path after the browser restores the terminal. For shell workflows, `--pick-to FILE` writes the selection to a new UTF-8 file instead; it refuses to overwrite an existing file. Quitting without a selection creates no file. `browse` needs interactive stdin and stdout; keep it out of pipelines and use `search` for piped results.
+
+For example, to pick a directory and change to it in the current PowerShell session, run this from the checkout root:
+
+```powershell
+$selection = Join-Path ([IO.Path]::GetTempPath()) "bloodhound-$([guid]::NewGuid()).txt"
+try {
+    .\build\bloodhound.exe browse --pick-to $selection .
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $selection)) {
+        $picked = Get-Content -LiteralPath $selection -Raw -Encoding UTF8
+        $directory = $picked.TrimEnd("`n")
+        if (Test-Path -LiteralPath $directory -PathType Container) {
+            Set-Location -LiteralPath $directory
+        }
+    }
+} finally {
+    if (Test-Path -LiteralPath $selection) { Remove-Item -LiteralPath $selection }
+}
+```
+
+## Search from the command line
 
 ```text
 bloodhound search [OPTIONS] QUERY [ROOT]
@@ -50,7 +90,9 @@ bloodhound search [OPTIONS] QUERY [ROOT]
 
 ## Architecture and development
 
-`main.blood` wires the host services. `cli.blood` parses typed options and renders output. `query.blood` owns matching and entry filters. `search.blood` walks the filesystem through `std.sys.Fs` and streams matches and diagnostics through a sink shared by the CLI and the benchmark. The walk uses a directory worklist instead of recursive calls; its memory depends on the pending directories and current listing rather than the number of matches. A single very wide directory still requires a full listing. Scans are not snapshots: concurrent changes can affect what they see.
+`main.blood` wires host services; `cli.blood` handles typed arguments and command dispatch. `browse.blood` owns directory navigation, filtering, and selection. `browse_tui.blood` handles keys, draws the visible rows, and returns the selected path. It uses Blood's first-party `tui` and terminal libraries, pinned by `package.lock`, for rendering, input decoding, and console teardown.
+
+`query.blood` owns matching and entry filters. `search.blood` walks through `std.sys.Fs` and streams matches and diagnostics to the CLI or benchmark. The walk uses a directory worklist instead of recursive calls; its memory depends on the pending directories and current listing rather than the number of matches. A single very wide directory still requires a full listing. Browsing and search are not snapshots: concurrent changes can affect what they see.
 
 ```powershell
 blood test
@@ -80,7 +122,7 @@ Peak benchmark-process RSS was 5.29 MiB. These are warm, synthetic filesystem me
 
 ## Roadmap
 
-Next: harden Windows traversal and cancellation, measure startup and representative directory trees, and use those measurements to evaluate streaming enumeration and parallelism. Later milestones cover metadata, persistent incremental indexing and live updates, then full-text, developer, and document search with relevance ranking.
+Next: add a cancellable recursive picker inside the browser so you can jump directly to a project file without knowing its folder. Measure that workflow on representative Windows trees before choosing streaming enumeration or parallel traversal. Later milestones cover metadata, persistent incremental indexing and live updates, then full-text, developer, and document search with relevance ranking.
 
 ## License
 
