@@ -1,0 +1,74 @@
+namespace bloodhound
+
+priv const PREVIEW_BYTES: u64 = 32_768
+priv const PREVIEW_LINES: u64 = 240
+priv const PREVIEW_LINE_BYTES: u64 = 512
+
+priv struct Preview {
+    path: str,
+    detail: str = "",
+    notice: str = "",
+    lines: Vec<str> = [],
+    first: u64 = 0,
+}
+
+priv fn read_preview(path: str) -> Preview needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) { fail std.sys.io(.Invalid, path) }
+    let data = std.bytes.Bytes.with_capacity(PREVIEW_BYTES + 4)
+    let _ = std.sys.Fs.read_at(fd, 0, PREVIEW_BYTES + 4, mut data)?
+    let preview = decode_preview(path, data.view_of())
+    preview.detail = "${stat.len} bytes  |  Updated ${std.time.format_rfc3339(stat.modified)}"
+    preview
+}
+
+priv fn decode_preview(path: str, data: [u8]) -> Preview {
+    let preview = Preview { path: path.clone() }
+    if data.len() == 0 {
+        preview.notice = "Empty file"
+        return preview
+    }
+    let end = std.num.min(PREVIEW_BYTES, data.len())
+    if std.bytes.find_byte(data, 0, end, 0) < end {
+        preview.notice = "Binary or UTF-16 file. Use Open with to view it."
+        return preview
+    }
+    // Read up to four extra bytes so a UTF-8 character at the cutoff can finish.
+    let stop = end
+    while stop < data.len() && (data[stop] & 0xC0) == 0x80 { stop += 1 }
+    let text = try {
+        std.text.from_utf8_slice(data[..stop])?
+    } catch {
+        std.Malformed { .. } => {
+            preview.notice = "Not UTF-8 text. Use Open with to view it."
+            return preview
+        },
+    }
+
+    let lines = text.lines()
+    let shortened = false
+    for line in lines {
+        if preview.lines.len() == PREVIEW_LINES { break }
+        let cut = line.floor_char_boundary(std.num.min(PREVIEW_LINE_BYTES, line.len()))
+        let part = line[..cut].clone()
+        let row = std.text.replace_ascii_byte(part, '\t', ' ')
+        let safe = display_path(row)
+        if cut < line.len() {
+            safe.push(" [line clipped]")
+            shortened = true
+        }
+        preview.lines.push(safe)
+    }
+    let clipped = data.len() > PREVIEW_BYTES || lines.len() > PREVIEW_LINES
+    preview.notice = if clipped { "Preview clipped (32 KiB or 240 lines)" }
+        else if shortened { "UTF-8 preview | Long lines clipped" } else { "UTF-8 preview" }
+    preview
+}
+
+priv fn show_preview(path: str) -> Preview needs { std.sys.Fs } {
+    try { read_preview(path)? } catch {
+        std.sys.IoError { kind, .. } => Preview { path: path.clone(), notice: std.sys.IoKind.message(kind) },
+    }
+}

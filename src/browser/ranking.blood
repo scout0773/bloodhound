@@ -1,0 +1,50 @@
+namespace bloodhound
+
+priv const PICKER_LIMIT: u64 = 200
+
+/// Lower is better. The heap keeps the worst of the retained results at its root.
+@derive(Eq, Ord)
+priv struct RankedFile {
+    tier: u8,
+    depth: u64,
+    name: str,
+    path: str,
+}
+
+priv struct RankedFiles {
+    heap: std.BinaryHeap<RankedFile>,
+    flavor: std.path.PathFlavor,
+    term: str,
+    root: str,
+}
+
+priv fn retain_file(mut results: RankedFiles, path: str) {
+    let .Ok(leaf) = try std.path.file_name_in(results.flavor, path) else { return }
+    let name = std.text.ascii_lower_str(leaf)
+    let stem_matches = if std.path.extension_view_in(results.flavor, name) is .Some(ext) {
+        name[..name.len() - ext.len() - 1] == results.term
+    } else { false }
+    let tier: u8 = if name == results.term { 0 }
+        else if stem_matches { 1 }
+        else if name.starts_with(results.term) { 2 }
+        else { 3 }
+    let depth: u64 = 0
+    // Walk only the suffix under the search root. A trailing root separator is not depth.
+    for i in results.root.len()..path.len() {
+        if i > 0 && std.path.is_sep_in(results.flavor, path.byte(i)) &&
+            !std.path.is_sep_in(results.flavor, path.byte(i - 1)) { depth += 1 }
+    }
+    let candidate = RankedFile { tier, depth, name, path: path.clone() }
+    if results.heap.len() < PICKER_LIMIT {
+        results.heap.push(move candidate)
+    } else if results.heap.peek_view() is .Some(worst) && candidate < worst {
+        let _ = results.heap.replace_top(move candidate)
+    }
+}
+
+priv fn ranked_paths(mut results: RankedFiles) -> Vec<str> {
+    let matches = std.BinaryHeap.into_sorted_vec(std.mem.take(mut results.heap))
+    let paths: Vec<str> = Vec.with_capacity(matches.len())
+    for file in move matches { paths.push(file.path) }
+    paths
+}

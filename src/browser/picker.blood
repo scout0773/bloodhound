@@ -1,7 +1,5 @@
 namespace bloodhound
 
-priv const PICKER_LIMIT: u64 = 200
-
 priv struct PickerRequest {
     id: u64,
     root: str,
@@ -50,7 +48,7 @@ pub fn Picker.update(mut p: Picker, move update: PickerUpdate) -> tui.Action {
             if id != p.id { return .None }
             p.results = move paths
             p.searching = false
-            let capped: str = if stats.limit_reached { " (first $PICKER_LIMIT; refine query for more)" } else { "" }
+            let capped: str = if stats.matches > PICKER_LIMIT { " (best $PICKER_LIMIT shown)" } else { "" }
             let skipped = stats.unreadable_dirs + stats.unrepresentable_names
             let partial: str = if skipped > 0 { " · $skipped unreadable directories or names" } else { "" }
             p.notice = "${stats.matches} matches | ${stats.files_examined} files examined$capped$partial"
@@ -72,11 +70,11 @@ priv fn send_update(outbox: std.sync.Sink<PickerUpdate>, waker: terminal.Waker, 
 }
 
 priv layer PickerSink(
-    move results: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    move results: std.sync.Shared<std.sync.Mutex<RankedFiles>>,
     move generation: std.sync.Shared<std.sync.Atomic<u64>>, move id: u64,
 ): SearchSink {
     fn emit(path: str) {
-        std.sync.Shared.with_mutex(results) { mut paths => paths.push(path.clone()) }
+        std.sync.Shared.with_mutex(results) { mut files => retain_file(mut files, path) }
     }
 
     // The interactive footer reports a count rather than printing through the alternate screen.
@@ -97,9 +95,14 @@ priv fn picker_worker(requests: std.sync.Channel<PickerRequest>, outbox: std.syn
         let .Ok(request) = try requests.recv() else { break }
         let id = request.id
         if id != picker_generation(generation) { continue }
+        let options = SearchOptions { hidden: request.hidden, excluded_dirs: [".git"] }
+        let paths = std.sync.Shared.new_mutex(RankedFiles {
+            heap: std.BinaryHeap.with_capacity<RankedFile>(PICKER_LIMIT),
+            flavor: std.path.host_flavor(),
+            term: std.text.ascii_lower_str(request.term),
+            root: request.root.clone(),
+        })
         let query = Query { text: request.term, kind: .Files }
-        let options = SearchOptions { limit: PICKER_LIMIT, hidden: request.hidden, excluded_dirs: [".git"] }
-        let paths = std.sync.Shared.new_mutex<Vec<str>>([])
         defer std.sync.Shared.release_mutex(move paths)
         let update: PickerUpdate = try {
             let worker_paths = std.sync.Shared.share(paths)
@@ -107,7 +110,7 @@ priv fn picker_worker(requests: std.sync.Channel<PickerRequest>, outbox: std.syn
             let stats = provide { PickerSink(move worker_paths, move worker_generation, id) } {
                 search(request.root, query, options)?
             }
-            let found = std.sync.Shared.with_mutex(paths) { mut values => std.mem.take(mut values) }
+            let found = std.sync.Shared.with_mutex(paths) { mut values => ranked_paths(mut values) }
             .Done { id, paths: found, stats }
         } catch {
             std.sys.IoError { kind, .. } => .Failed { id, reason: std.sys.IoKind.message(kind) },
