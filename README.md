@@ -15,7 +15,7 @@ Download the package matching your machine from [GitHub Releases](https://github
 | Linux x64 | `Linux-x64.tar.gz` | Ubuntu 24.04 or a compatible glibc distribution |
 | Linux ARM64 | `Linux-arm64.tar.gz` | Ubuntu 24.04 or a compatible glibc distribution |
 
-Intel Macs, Windows ARM64, mobile, BSD, and Alpine/musl do not have release builds. On macOS or Linux, extract the archive and run `./hound` in a terminal. To use `hound` from any directory, move it into a directory on your `PATH`, such as `~/.local/bin`. The macOS archive is unsigned and not notarized; if macOS blocks it, follow [Apple’s instructions for opening a trusted app](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unidentified-developer-mh40616/mac), or use the source build below.
+Intel Macs, Windows ARM64, mobile, BSD, and Alpine/musl do not have release builds.
 
 ### Windows setup
 
@@ -30,6 +30,20 @@ hound --help
 ```
 
 The installer needs no administrator rights. By default it adds `hound` to your user `PATH` and creates **Bloodhound** shortcuts in the Start Menu and on the desktop. You can turn off the desktop shortcut in Setup. Clicking either shortcut opens Bloodhound in your Windows console host, starting in Documents. Remove it through **Settings → Apps → Installed apps**. If you prefer no installation, extract the portable ZIP and double-click `hound.exe` or run it from an existing terminal. The packaged executable does not require the Blood developer toolchain.
+
+### macOS and Linux setup
+
+Extract the downloaded archive in a folder of your choice. From a terminal in that folder, run `./hound` to browse it or `./hound browse ~/Documents` to open Documents. To make the `hound` shorthand available in the current shell:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 ./hound "$HOME/.local/bin/hound"
+export PATH="$HOME/.local/bin:$PATH"
+hound --version
+hound
+```
+
+If `~/.local/bin` is not already on your `PATH`, add the `export` line to your shell’s startup file (`~/.zshrc` for Zsh or `~/.bashrc` for Bash). The macOS build is not notarized. If macOS blocks the download, follow [Apple’s instructions for opening a trusted app](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unidentified-developer-mh40616/mac), or build from source below.
 
 ## Build from source
 

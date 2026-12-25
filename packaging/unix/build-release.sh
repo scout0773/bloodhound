@@ -22,7 +22,7 @@ if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; th
 fi
 
 fixture=$(mktemp -d)
-trap 'rm -rf -- "$fixture"' EXIT
+trap 'rm -rf -- "$fixture"' 0
 touch "$fixture/sample.txt"
 ./build/hound browse --help > "$fixture/help"
 grep -q -- '--find' "$fixture/help"
