@@ -44,7 +44,7 @@ The browser starts in the current directory if you omit the path. Folders appear
 
 Picking prints the absolute path after the browser restores the terminal. For shell workflows, `--pick-to FILE` writes the selection to a new UTF-8 file instead; it refuses to overwrite an existing file. Quitting without a selection creates no file. `browse` needs interactive stdin and stdout; keep it out of pipelines and use `search` for piped results.
 
-**File actions:** press `Enter` on a file for **Open with…** (`o`), **Reveal in folder** (`g`), **Pick path** (`p`), or **Preview text** (`v`). Open with hands the exact file path to Windows' app chooser, which presents registered apps based on the file type. It requires a Windows desktop session. Bloodhound does not set a default app or select an application for you. Native executable and shell-link file types are excluded; the app you choose has its own privacy settings.
+**File actions:** press `Enter` on a file for **Open with…** (`o`), **Reveal in folder** (`g`), **Pick path** (`p`), or **Preview text** (`v`). Open with starts with apps Windows recommends for the extension. Type an app or executable name to fuzzy-search those apps, Windows App Paths registrations, and `.exe` files in local, absolute `PATH` directories. For example, `Z` or `Zd` can find `Zed.exe` even for a file type Zed hasn't registered. `[program]` results may not support the file type. The selected executable's absolute path appears below the list when available. Use arrows to select, `Enter` to open, or `Esc` to go back. Bloodhound leaves default associations alone. The chosen app may open its own window. Native executable and shell-link files cannot be opened as documents.
 
 **Recursive find:** `f` searches below the current folder using ASCII-insensitive substring matching. Start directly in this view with `browse --find QUERY [ROOT]`. Exact filenames come first, then exact stems, prefixes, and other substring matches. Shallower files win ties within each group, followed by name and path. A background worker scans the tree and keeps the best 200 results in memory, so a strong match near the end of the scan can still rank first. Use `/` to edit the query, `g` to reveal a file, and `Esc` to return to browsing and cancel the scan. Cancellation may wait for the current filesystem call. `.git` directories are always pruned in this view.
 
@@ -106,10 +106,10 @@ bloodhound search [OPTIONS] QUERY [ROOT]
 | [`src/cli/`](src/cli/) | Typed argument parsing, search output, and CLI tests |
 | [`src/browser/`](src/browser/) | Directory navigation, terminal UI, bounded result ranking, file preview, and browser tests |
 | [`src/search/`](src/search/) | Query matching, entry filters, filesystem traversal, and matching tests |
-| [`src/platform/`](src/platform/) | Windows shell app chooser integration |
+| [`src/platform/`](src/platform/) | Windows file association discovery and app invocation |
 | [`src/benchmark/`](src/benchmark/) | Reproducible filesystem search benchmark |
 
-The recursive picker runs on one scoped worker and ignores superseded results. The console is restored before opening the Windows app chooser, and the browser resumes when Windows returns control.
+The recursive picker runs on one scoped worker and ignores superseded results. The app picker queries Windows Shell associations on demand and invokes the exact registered handler the user selects. The browser keeps its state and remains in the terminal.
 
 The search engine walks through `std.sys.Fs` and streams matches and diagnostics. It uses a directory worklist instead of recursive calls; its memory depends on pending directories and the current listing rather than the number of matches. A single very wide directory still requires a full listing. Browsing and search are not snapshots: concurrent changes can affect what they see.
 

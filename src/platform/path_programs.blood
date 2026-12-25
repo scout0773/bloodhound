@@ -1,0 +1,111 @@
+namespace bloodhound
+
+@target(os: "windows")
+priv extern service WinAppPaths {
+    fn open(key: u64, @ptr subkey: [u16], options: u32, access: u32, mut result: u64) -> i32 = "RegOpenKeyExW"
+    fn close(key: u64) -> i32 = "RegCloseKey"
+    fn next(key: u64, index: u32, @ptr mut name: [u16], mut length: u32, reserved: u64, class: u64, class_length: u64, stamp: u64) -> i32 = "RegEnumKeyExW"
+    fn read(key: u64, @ptr subkey: [u16], value: u64, flags: u32, kind: u64, @ptr mut data: [u16], mut bytes: u32) -> i32 = "RegGetValueW"
+}
+
+priv fn registered_programs(hive: u64, mut programs: Vec<OpenApp>) needs { WinAppPaths, std.sys.Fs } {
+    let subkey = std.sys.utf8_to_utf16_nul("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths")
+    let key: u64 = 0
+    // KEY_READ, with no writes or registry redirection overrides.
+    if WinAppPaths.open(hive, subkey, 0, 0x20019, mut key) != 0 { return }
+    defer { let _ = WinAppPaths.close(key) }
+    let name: [u16; 256] = [0; 256]
+    let data: [u16; 32768] = [0; 32768]
+    for i in 0..4096u32 {
+        let length: u32 = 256
+        if WinAppPaths.next(key, i, mut name, mut length, 0, 0, 0, 0) != 0 { break }
+        if length >= 256 { continue }
+        let bytes: u32 = 65536
+        // RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ. Read only the unnamed executable value.
+        if WinAppPaths.read(key, name[..length.to_u64() + 1], 0, 6, 0, mut data, mut bytes) != 0 { continue }
+        let units = bytes.to_u64() / 2
+        if units == 0 || units > data.len() || data[units - 1] != 0 { continue }
+        let raw = std.utf16.utf16_to_utf8_lossy(data[..units - 1])
+        let executable = unquote_program_path(raw)
+        if !local_program_path(executable) { continue }
+        let .Ok(meta) = try std.sys.Fs.lstat(executable) else { continue }
+        if !(meta.kind is .File) { continue }
+        let .Ok(leaf) = try std.path.file_name_in(.Windows, executable) else { continue }
+        let label = leaf[..leaf.len() - 4].clone()
+        programs.push(OpenApp { id: executable.clone(), label, executable, direct: true })
+    }
+}
+
+priv fn unquote_program_path(text: str) -> str {
+    let path = text.trim()
+    if path.len() >= 2 && path.starts_with("\"") && path.ends_with("\"") { path[1..path.len() - 1].clone() }
+    else { path.clone() }
+}
+
+priv fn local_program_path(path: str) -> bool {
+    if !std.path.is_abs_in(.Windows, path) || path.starts_with("\\\\") || path.contains("\0") || path.contains("\"") { return false }
+    let .Some(ext) = std.path.extension_view_in(.Windows, path) else { return false }
+    std.text.eq_ignore_ascii_case(ext, "exe")
+}
+
+priv fn installed_programs() -> Vec<OpenApp> needs { WinAppPaths, std.sys.Env, std.sys.Fs } {
+    let programs = path_programs()
+    if std.os.target() is .Windows {
+        registered_programs(0xFFFFFFFF80000001, mut programs) // HKEY_CURRENT_USER
+        registered_programs(0xFFFFFFFF80000002, mut programs) // HKEY_LOCAL_MACHINE
+    }
+    let seen: Set<str> = []
+    let unique: Vec<OpenApp> = []
+    for app in move programs {
+        if seen.insert(std.text.ascii_lower_str(app.executable)) { unique.push(move app) }
+    }
+    unique
+}
+
+// Only explicit absolute desktop PATH entries; never search the working directory by default.
+priv fn path_programs() -> Vec<OpenApp> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let programs: Vec<OpenApp> = []
+    let visited: Set<str> = []
+    for raw in path.split(";") {
+        let folder = unquote_program_path(raw)
+        if !std.path.is_abs_in(.Windows, folder) || folder.starts_with("\\\\") { continue }
+        let .Ok(resolved) = try std.sys.Fs.resolve(folder) else { continue }
+        if resolved.starts_with("\\\\") || !visited.insert(std.text.ascii_lower_str(resolved)) { continue }
+        let .Ok(entries) = try std.sys.Fs.list(resolved) else { continue }
+        for entry in entries {
+            if !(entry.kind is .File) { continue }
+            let .Some(ext) = std.path.extension_view_in(.Windows, entry.name) else { continue }
+            if !std.text.eq_ignore_ascii_case(ext, "exe") { continue }
+            let executable = std.path.join_in(.Windows, resolved, entry.name)
+            let label = entry.name[..entry.name.len() - 4].clone()
+            programs.push(OpenApp { id: executable.clone(), label, executable, direct: true })
+        }
+    }
+    programs
+}
+
+priv fn launch_program(path: str, executable: str) needs { std.sys.Fs, std.sys.Process } fails { OpenError } {
+    try {
+        if !local_program_path(executable) {
+            fail OpenError { message: "The program must be a local executable with an absolute path" }
+        }
+        let meta = std.sys.Fs.lstat(executable)?
+        if !(meta.kind is .File) { fail OpenError { message: "The executable is no longer available" } }
+        let cmd = std.sys.command(executable)
+        cmd.args.push(path.clone())
+        let child = std.sys.spawn_io(cmd, .{
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true,
+        })?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => (),
+            .Err(std.sys.IoDetachError { child: running, error }) => {
+                std.sys.IoChild.abort(move running)
+                fail OpenError { message: "Could not detach the selected program: ${std.sys.IoKind.message(error.kind)}" }
+            },
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail OpenError { message: std.sys.IoKind.message(kind) },
+        OpenError { message } => fail OpenError { message },
+    }
+}

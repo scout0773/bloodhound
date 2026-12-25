@@ -1,7 +1,7 @@
 namespace bloodhound
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.os.ExitCleanup,
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.os.ExitCleanup,
         std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         let command = try { parse_command(std.os.args())? } catch { CliExit { code } => return code }
         match move command {
@@ -9,7 +9,9 @@ pub fn main() -> u8 {
             .Some(.Search(args)) => run_search_command(args),
             .Some(.Browse(args)) => {
                 if std.os.target() is .Windows {
-                    provide { WinFileOpener, FileOpener.Windows } { run_browse_command(args) }
+                    provide { std.Unsafe } {
+                        provide { WinFileOpener, WinAssocVtable, WinAppPaths, FileOpener.Windows } { run_browse_command(args) }
+                    }
                 } else {
                     provide { FileOpener.Unsupported } { run_browse_command(args) }
                 }

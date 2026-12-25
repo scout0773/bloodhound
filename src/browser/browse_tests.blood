@@ -183,29 +183,63 @@ test "leaving a recursive search invalidates its pending result" {
 }
 
 priv layer TestOpener: FileOpener {
-    fn choose(path: str) -> OpenWithResult {
-        if path.ends_with("README.md") { .Cancelled } else { .Failed("test handler refused the file") }
+    fn apps(path: str) -> Vec<OpenApp> {
+        if !path.ends_with("README.md") { return [] }
+        [OpenApp { id: "viewer", label: "Fixture Reader", recommended: true }, OpenApp { id: "editor", label: "Fixture Editor" }]
+    }
+
+    fn programs() -> Vec<OpenApp> {
+        [OpenApp { id: "zed", label: "Zed", executable: "C:\\Apps\\Zed\\Zed.exe", direct: true }]
+    }
+
+    fn launch(path: str, app: OpenApp) fails { OpenError } {
+        if !path.ends_with("README.md") || app.id != "editor" { fail OpenError { message: "test handler refused the file" } }
     }
 }
 
-test "opening is explicit and rechecks stale files and executable extensions" {
+test "the terminal app picker opens only the selected app and rechecks stale files" {
     provide { std.sys.MemFs, TestOpener } {
         browser_fixture()?
         std.sys.write_text("/workspace/Run.EXE", "")?
-        assert open_selected("/workspace/README.md") == "No application selected"
-        assert open_selected("/workspace/.env") == "test handler refused the file"
-        assert open_selected("/workspace/Run.EXE") == "Selection is no longer an openable file"
+        assert (try check_open_file("/workspace/Run.EXE")).is_err()
         assert !can_open_document("/workspace/shortcut.LNK")
         assert can_open_document("/workspace/script.ps1")
         let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
         Browser.set_filter(mut screen.browser, "README.md")
         assert press(mut screen, terminal.KEY_ENTER) is .Redraw
-        assert screen.open_with is .None
+        assert screen.app_action is .None
         if std.os.target() is .Windows {
-            assert press(mut screen, 'o') is .Quit
-            assert (screen.open_with ?? "").ends_with("README.md")
+            assert press(mut screen, 'o') is .Redraw
+            apply_app_action(mut screen)
+            let app = tui.TestApp.new<PickerUpdate>(72, 10)
+            app.draw { mut v => draw_browser(mut screen, mut v) }
+            assert app.contains("Fixture Reader")
+            assert app.contains("Fixture Editor")
+            assert app.ansi_str().contains("48;2;220;31;58")
+            assert !app.contains("Sent to")
+            assert press(mut screen, terminal.KEY_DOWN) is .Redraw
+            assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+            apply_app_action(mut screen)
+            app.draw { mut v => draw_browser(mut screen, mut v) }
+            assert app.contains("Sent to Fixture Editor")
+            assert press(mut screen, 'Z') is .Redraw
+            apply_app_action(mut screen)
+            app.draw { mut v => draw_browser(mut screen, mut v) }
+            assert app.contains("C:\\Apps\\Zed\\Zed.exe")
+            assert !app.contains("Fixture Reader")
+            assert press(mut screen, 'd') is .Redraw
+            app.draw { mut v => draw_browser(mut screen, mut v) }
+            assert app.contains("Zed")
+            assert press(mut screen, terminal.KEY_BACKSPACE) is .Redraw
+            assert press(mut screen, terminal.KEY_BACKSPACE) is .Redraw
+            std.sys.Fs.remove("/workspace/README.md")?
+            assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+            apply_app_action(mut screen)
+            app.draw { mut v => draw_browser(mut screen, mut v) }
+            assert app.contains(std.sys.IoKind.message(.NotFound))
+            assert press(mut screen, terminal.KEY_ESCAPE) is .Redraw
+            assert screen.app_menu is .None
+            assert screen.menu is .Some(_)
         }
-        std.sys.Fs.remove("/workspace/README.md")?
-        assert open_selected("/workspace/README.md") == std.sys.IoKind.message(.NotFound)
     }
 }

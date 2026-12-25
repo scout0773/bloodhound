@@ -28,7 +28,8 @@ priv struct BrowseScreen {
     first: u64 = 0,
     rows: u64 = 1,
     picked: Option<str> = .None,
-    open_with: Option<str> = .None,
+    app_menu: Option<AppMenu> = .None,
+    app_action: Option<AppAction> = .None,
     menu: Option<FileMenu> = .None,
     preview: Option<Preview> = .None,
     help: bool = false,
@@ -58,6 +59,10 @@ priv fn draw_browser(mut screen: BrowseScreen, mut v: tui.View<PickerUpdate>) {
     screen.rows = v.rows.to_u64() - 5
     if screen.help {
         draw_help(mut v)
+        return
+    }
+    if screen.app_menu is .Some(menu) {
+        draw_app_menu(menu, mut v)
         return
     }
     if screen.menu is .Some(menu) {
@@ -157,7 +162,7 @@ priv fn draw_picker(mut screen: BrowseScreen, mut v: tui.View<PickerUpdate>) {
 
 priv fn draw_header(title: str, mut v: tui.View<PickerUpdate>) {
     v.row(tui.Box { width: .Fill }) { mut v =>
-        v.text(" BLOODHOUND ", .{ foreground: tui.Color.hex(0x0B2623), background: tui.Color.hex(0x8CE5CB), bold: true })
+        v.text(" BLOODHOUND ", .{ foreground: tui.Color.hex(0xFFFFFF), background: tui.Color.hex(0xDC1F3A), bold: true })
         v.text("  $title", .{ width: .Fill, bold: true })
     }
 }
@@ -290,9 +295,9 @@ priv fn menu_event(mut screen: BrowseScreen, move menu: FileMenu, ev: terminal.E
             else if key_is(ev, 'v') { 3 } else { menu.selected }
         if choice == 0 {
             if menu.available() {
-                screen.open_with = .Some(menu.path.clone())
+                screen.app_action = .Some(.List(menu.path.clone()))
                 screen.menu = .Some(move menu)
-                return .Quit
+                return .Redraw
             }
             menu.status = "Open with requires Windows and a document file"
         } else if choice == 3 {
@@ -396,6 +401,7 @@ priv fn browse_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) 
         screen.help = true
         return .Redraw
     }
+    if screen.app_menu is .Some(_) { return app_menu_event(mut screen, ev, input) }
     if screen.menu is .Some(_) {
         let .Some(menu) = std.mem.take(mut screen.menu) else { return .None }
         if key_is(ev, 'q') { return .Quit }
@@ -482,24 +488,10 @@ priv fn run_browser(args: BrowseArgs) -> u8 needs {
         screen.picker.term = query.clone()
         screen.request = Picker.focus(mut screen.picker, screen.browser.directory.path, screen.browser.hidden)
     }
-    loop {
-        let status = terminal_session(mut screen)?
-        if status != 0 {
-            std.sys.Stdio.eprintln("bloodhound: terminal session failed (status $status)")
-            return 1
-        }
-        let .Some(path) = std.mem.take(mut screen.open_with) else { break }
-        if screen.picker.searching {
-            screen.picker.searching = false
-            screen.picker.notice = "Search stopped while opening file · / to run again"
-        }
-        let message = open_selected(path)
-        if message.is_empty() {
-            screen.menu = .None
-        } else {
-            let selected: u64 = 0
-            screen.menu = .Some(FileMenu { path, selected, status: message })
-        }
+    let status = terminal_session(mut screen)?
+    if status != 0 {
+        std.sys.Stdio.eprintln("bloodhound: terminal session failed (status $status)")
+        return 1
     }
     if screen.picked is .Some(path) {
         if args.pick_to is .Some(target) { write_pick(path, target)? } else { std.sys.Stdio.write_out("$path\n")? }
@@ -507,23 +499,9 @@ priv fn run_browser(args: BrowseArgs) -> u8 needs {
     0
 }
 
-priv fn open_selected(path: str) -> str needs { std.sys.Fs, FileOpener } {
-    try {
-        let current = std.sys.Fs.lstat(path)?
-        if !(current.kind is .File) || !can_open_document(path) { return "Selection is no longer an openable file" }
-        match FileOpener.choose(path) {
-            .Opened => "",
-            .Cancelled => "No application selected",
-            .Failed(message) => message,
-        }
-    } catch {
-        std.sys.IoError { kind, .. } => std.sys.IoKind.message(kind),
-    }
-}
-
 priv fn terminal_session(mut screen: BrowseScreen) -> i32 needs {
     std.sys.Fs, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
-    std.tasks.Tasks, terminal.TermWakeSys,
+    std.tasks.Tasks, terminal.TermWakeSys, FileOpener,
 } fails { std.sys.IoError } {
     let config = tui.RunConfig { mouse: false, kitty: false, probes: false }
     let rt = tui.Runtime.new<PickerUpdate>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
@@ -550,6 +528,7 @@ priv fn terminal_session(mut screen: BrowseScreen) -> i32 needs {
             { mut s, move update => Picker.update(mut s.picker, move update) },
             { mut s, ev, input =>
                 let action = browse_event(mut s, ev, input)
+                apply_app_action(mut s)
                 std.sync.Shared.with(generation) { value => value.store(s.picker.id, .Release) }
                 if std.mem.take(mut s.request) is .Some(request) {
                     // Keep only the newest request when the worker is busy.
