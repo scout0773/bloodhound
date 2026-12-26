@@ -5,9 +5,9 @@ priv const MAX_FILTER_BYTES: u64 = 1024
 pub fn run_browse_command(args: BrowseArgs) -> u8 needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
     std.tasks.Tasks, terminal.TermWakeSys, FileOpener,
-    std.sys.Process, RenameNative,
+    std.sys.Process, RenameNative, WindowsDesktop,
 } {
-    if args.root.is_empty() || (args.pick_to is .Some(file) && file.is_empty()) {
+    if (args.root is .Some(root) && root.is_empty()) || (args.pick_to is .Some(file) && file.is_empty()) {
         std.sys.Stdio.eprintln("bloodhound: root and --pick-to paths must not be empty")
         return 2
     }
@@ -29,6 +29,10 @@ priv struct BrowseScreen {
     first: u64 = 0,
     rows: u64 = 1,
     picked: Option<str> = .None,
+    pick_to: Option<str> = .None,
+    clipboard: Option<str> = .None,
+    close_terminal: bool = false,
+    drives: Vec<str> = [],
     app_menu: Option<AppMenu> = .None,
     app_action: Option<AppAction> = .None,
     menu: Option<FileMenu> = .None,
@@ -56,6 +60,7 @@ priv struct FileMenu {
     path: str,
     selected: u64 = 0,
     status: str = "",
+    exporting: bool = false,
 }
 
 priv fn FileMenu.available(menu: FileMenu) -> bool {
@@ -138,13 +143,15 @@ priv fn draw_browser(mut screen: BrowseScreen, mut v: tui.View<PickerUpdate>) {
             "  |  ${b.directory.skipped_names} names skipped (not UTF-8)"
         } else { "" }
         v.text(" ${b.marks.len()} marked  ·  $selected/$total  ·  $hidden$notice", .{ width: .Fill, bold: true })
-        v.text(" $keys", .{ width: .Fill, dim: true })
+        let footer = if b.marks.len() > 0 && !screen.editing { " : Batch actions for marked items  |  Space unmark" } else { " $keys" }
+        v.text(footer, .{ width: .Fill, dim: true })
     }
 }
 
 priv fn draw_file_menu(menu: FileMenu, mut v: tui.View<PickerUpdate>) {
     let open: str = if menu.available() { "Open with...  [o]" } else { "Open with...  (unavailable)" }
-    let labels: [str; 3] = [open, "Pick path  [p]", "Inspect / preview  [v]"]
+    let handoff = if menu.exporting { "Export path and quit  [p]" } else { "Copy path to clipboard  [p]" }
+    let labels: [str; 3] = [open, handoff, "Inspect / preview  [v]"]
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         draw_header("File actions", mut v)
         v.text(" ${display_path(menu.path)}", .{ width: .Fill, cut: .Left, dim: true })
@@ -185,7 +192,8 @@ priv fn draw_picker(mut screen: BrowseScreen, mut v: tui.View<PickerUpdate>) {
         }
         let notice = if screen.mark_notice.is_empty() { p.notice.clone() } else { screen.mark_notice.clone() }
         v.text(" ${screen.browser.marks.len()} marked  ·  $count/$total  ·  ${display_path(notice)}", .{ width: .Fill, bold: true })
-        v.text(" $help", .{ width: .Fill, dim: true })
+        let footer = if screen.browser.marks.len() > 0 && !p.editing { " : Batch actions for marked items  |  Space mark/unmark  Esc back" } else { " $help" }
+        v.text(footer, .{ width: .Fill, dim: true })
     }
 }
 
@@ -232,7 +240,7 @@ priv fn draw_help(mut v: tui.View<PickerUpdate>) {
             v.text(" : / Ctrl+P  Command palette     Space  Mark", .{ width: .Fill })
             v.text(" t / Tab     New / next tab      [ ]  Back / forward", .{ width: .Fill })
             v.text(" b Bookmarks    B Save    1–9 Jump    H History", .{ width: .Fill })
-            v.text(" p  Pick      o  Open (actions)", .{ width: .Fill })
+            v.text(" p  Copy path  o  Open with  d  Drives", .{ width: .Fill })
             v.text(" .  Hidden    r  Refresh             q  Quit", .{ width: .Fill })
         } else {
             v.text(" ↑↓ Move   Enter Select", .{ width: .Fill })
@@ -304,11 +312,15 @@ priv fn choose_path(mut screen: BrowseScreen, path: str) -> tui.Action needs { s
     if screen.operation_running { screen.browser.status = "Wait for the current file operation to finish"; return .Redraw }
     if terminal.has_term_hazard(path) {
         if screen.menu is .Some(menu) {
-            screen.menu = .Some(FileMenu { path: menu.path.clone(), selected: menu.selected, status: "Cannot print a path containing terminal controls" })
-        } else { screen.browser.status = "Cannot print a path containing terminal controls" }
+            screen.menu = .Some(FileMenu { status: "Cannot copy a path containing terminal controls", ..menu })
+        } else { screen.browser.status = "Cannot copy a path containing terminal controls" }
         return .Redraw
     }
     record_file_visit(mut screen, path)
+    if screen.pick_to.is_none() {
+        screen.clipboard = .Some(path.clone())
+        return .Redraw
+    }
     screen.picked = .Some(path.clone())
     .Quit
 }
@@ -324,7 +336,7 @@ priv fn menu_event(mut screen: BrowseScreen, move menu: FileMenu, ev: terminal.E
             else if key_is(ev, 'v') { 2 } else { menu.selected }
         if choice == 0 {
             if menu.available() {
-                screen.app_action = .Some(.List(menu.path.clone()))
+                screen.app_action = .Some(.List { path: menu.path.clone() })
                 screen.menu = .Some(move menu)
                 return .Redraw
             }
@@ -357,7 +369,7 @@ priv fn preview_event(mut screen: BrowseScreen, move preview: Preview, ev: termi
             preview.first = 0
         }
     } else if key_is(ev, terminal.KEY_ENTER) {
-        if !preview.detail.is_empty() { screen.menu = .Some(FileMenu { path: preview.path.clone() }) }
+        if !preview.detail.is_empty() { screen.menu = .Some(FileMenu { path: preview.path.clone(), exporting: screen.pick_to.is_some() }) }
     } else if key_is(ev, terminal.KEY_UP) || key_is(ev, 'k') || key_is(ev, terminal.KEY_PAGE_UP) {
         let step = if key_is(ev, terminal.KEY_PAGE_UP) { screen.rows } else { 1 }
         preview.first = first - std.num.min(first, step)
@@ -382,7 +394,7 @@ priv fn pick_file(mut screen: BrowseScreen, path: str) -> tui.Action needs { std
     }
     let status: str = "File is no longer available; refresh the listing"
     if screen.menu is .Some(menu) {
-        screen.menu = .Some(FileMenu { path: menu.path.clone(), selected: menu.selected, status })
+        screen.menu = .Some(FileMenu { status, ..menu })
     } else { screen.picker.notice = status }
     .Redraw
 }
@@ -417,7 +429,7 @@ priv fn picker_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) 
         record_file_visit(mut screen, path)
         if key_is(ev, 'p') { return pick_file(mut screen, path) }
         if key_is(ev, 'v') { inspect_selection(mut screen, path) }
-        else { screen.menu = .Some(FileMenu { path }) }
+        else { file_actions(mut screen, move path) }
     } else { return .None }
     .Redraw
 }
@@ -509,6 +521,8 @@ priv fn browser_key(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) -
         return run_palette_action(mut screen, .NewTab)
     } else if key_is(ev, 'w') {
         close_tab(mut screen)
+    } else if key_is(ev, 'd') {
+        show_drives(mut screen)
     } else if key_is(ev, '[') || key_is(ev, ']') {
         Browser.travel(mut screen.browser, key_is(ev, '['))
     } else if key_is(ev, terminal.KEY_UP) || key_is(ev, 'k') {
@@ -530,14 +544,21 @@ priv fn browser_key(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) -
         let path = selection_path(screen)
         inspect_selection(mut screen, path)
         record_file_visit(mut screen, path)
+    } else if key_is(ev, 'o') {
+        return run_palette_action(mut screen, .OpenWith)
     } else if key_is(ev, terminal.KEY_ENTER) || key_is(ev, 'p') {
         if Browser.activate(mut screen.browser, key_is(ev, 'p')) is .Some(path) {
             if key_is(ev, 'p') { return choose_path(mut screen, path) }
             record_file_visit(mut screen, path)
-            screen.menu = .Some(FileMenu { path })
+            file_actions(mut screen, move path)
         }
     } else { return .None }
     .Redraw
+}
+
+priv fn file_actions(mut screen: BrowseScreen, move path: str) {
+    if preferred_app(screen.workspace, path).is_some() { screen.app_action = .Some(.Preferred(path.clone())) }
+    screen.menu = .Some(FileMenu { path, exporting: screen.pick_to.is_some() })
 }
 
 priv fn record_file_visit(mut screen: BrowseScreen, path: str) needs { std.sys.Fs } {
@@ -570,13 +591,14 @@ priv fn write_pick(path: str, target: str) needs { std.sys.Fs } fails { std.sys.
 priv fn run_browser(args: BrowseArgs) -> u8 needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
     std.tasks.Tasks, terminal.TermWakeSys, FileOpener,
-    std.sys.Process, RenameNative,
+    std.sys.Process, RenameNative, WindowsDesktop,
 } fails { std.sys.IoError } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
         std.sys.Stdio.eprintln("bloodhound: the browser requires an interactive terminal; use hound search when piping results")
         return 1
     }
-    let screen = BrowseScreen { browser: Browser.open(args.root, args.hidden.on)?, state_path: workspace_path() }
+    let screen = BrowseScreen { browser: Browser.open(args.root ?? ".", args.hidden.on)?, state_path: workspace_path(),
+        pick_to: args.pick_to.clone(), drives: desktop_drives() }
     let initial = screen.browser.directory.path.clone()
     record_visit(mut screen, initial, .Directory)
     for path in args.tab {
@@ -593,13 +615,22 @@ priv fn run_browser(args: BrowseArgs) -> u8 needs {
         screen.request = Picker.focus(mut screen.picker, screen.browser.directory.path, screen.browser.hidden)
     }
     if args.palette.on { show_commands(mut screen) }
+    else if args.root.is_none() && args.find.is_none() && args.pick_to.is_none() && args.tab.is_empty() && screen.drives.len() > 1 {
+        show_drives(mut screen)
+    }
     let status = terminal_session(mut screen)?
     if status != 0 {
         std.sys.Stdio.eprintln("bloodhound: terminal session failed (status $status)")
         return 1
     }
-    if screen.picked is .Some(path) {
-        if args.pick_to is .Some(target) { write_pick(path, target)? } else { std.sys.Stdio.write_out("$path\n")? }
+    if screen.close_terminal {
+        if args.terminal_exit.on { return 36 }
+        if !close_console() {
+            std.sys.Stdio.eprintln("Bloodhound: this terminal does not expose a close command; use the --terminal-exit shell wrapper documented in the README")
+        }
+    }
+    if screen.picked is .Some(path) && args.pick_to is .Some(target) {
+        write_pick(path, target)?
     }
     0
 }
@@ -607,7 +638,7 @@ priv fn run_browser(args: BrowseArgs) -> u8 needs {
 priv fn terminal_session(mut screen: BrowseScreen) -> i32 needs {
     std.sys.Fs, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
     std.tasks.Tasks, terminal.TermWakeSys, FileOpener,
-    std.sys.Process, RenameNative,
+    std.sys.Process, RenameNative, std.sys.Stdio, WindowsDesktop,
 } fails { std.sys.IoError } {
     let config = tui.RunConfig { mouse: false, kitty: false, probes: false }
     let rt = tui.Runtime.new<PickerUpdate>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
@@ -644,6 +675,7 @@ priv fn terminal_session(mut screen: BrowseScreen) -> i32 needs {
             { mut s, ev, input =>
                 let action = browse_event(mut s, ev, input)
                 apply_app_action(mut s)
+                apply_clipboard(mut s)
                 sync_git(mut s, git)
                 if std.mem.take(mut s.operation) is .Some(job) {
                     if operations.try_send(move job).is_err() {
@@ -668,6 +700,16 @@ priv fn terminal_session(mut screen: BrowseScreen) -> i32 needs {
         std.tasks.Task.join_ok(move operation_task)
         status
     }
+}
+
+priv fn apply_clipboard(mut screen: BrowseScreen) needs { std.sys.Stdio, WindowsDesktop } {
+    let .Some(path) = std.mem.take(mut screen.clipboard) else { return }
+    let notice = try { copy_to_clipboard(path)? } catch {
+        std.sys.IoError { kind, .. } => "Clipboard: ${std.sys.IoKind.message(kind)}",
+    }
+    if screen.menu is .Some(menu) { screen.menu = .Some(FileMenu { status: notice, ..menu }) }
+    else if screen.picker.active { screen.picker.notice = move notice }
+    else { screen.browser.status = move notice }
 }
 
 priv fn sync_git(mut screen: BrowseScreen, program: str) needs { std.sys.Env, std.sys.Process } {

@@ -86,7 +86,7 @@ priv fn press(mut screen: BrowseScreen, code: u32) -> tui.Action needs { std.sys
 test "terminal keyboard flow filters and picks from the drawn listing" {
     provide { std.sys.MemFs } {
         browser_fixture()?
-        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)?, pick_to: .Some("selection.txt") }
         let app = tui.TestApp.new<PickerUpdate>(80, 10)
         app.draw { mut v => draw_browser(mut screen, mut v) }
         assert app.contains("BLOODHOUND")

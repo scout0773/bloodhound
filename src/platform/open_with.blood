@@ -6,6 +6,7 @@ pub struct OpenApp {
     recommended: bool = false,
     executable: str = "",
     direct: bool = false,
+    activation_id: str = "",
 }
 
 pub struct OpenError { message: str }
@@ -16,27 +17,12 @@ pub service FileOpener {
     fn launch(path: str, app: OpenApp) fails { OpenError }
 }
 
-@repr(C)
-@derive(Copy)
-priv struct ShellGuid {
-    a: u32,
-    b: u16,
-    c: u16,
-    d: [u8; 8],
-}
-
-priv const IID_SHELL_ITEM: ShellGuid = ShellGuid { a: 0x43826D1E, b: 0xE718, c: 0x42EE, d: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE] }
-priv const BHID_DATA_OBJECT: ShellGuid = ShellGuid { a: 0xB8C0BD9F, b: 0xED24, c: 0x455C, d: [0x83, 0xE6, 0xD5, 0x39, 0x0C, 0x4F, 0xE8, 0xC4] }
-priv const IID_DATA_OBJECT: ShellGuid = ShellGuid { a: 0x0000010E, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
-
 // Vtable indices from the Windows SDK; interfaces begin with the three IUnknown slots.
 priv const RELEASE: u64 = 2
 priv const NEXT_HANDLER: u64 = 3
 priv const GET_NAME: u64 = 3
 priv const GET_UI_NAME: u64 = 4
 priv const IS_RECOMMENDED: u64 = 6
-priv const INVOKE: u64 = 8
-priv const BIND_TO_HANDLER: u64 = 3
 
 @target(os: "windows")
 priv extern service WinFileOpener {
@@ -44,8 +30,6 @@ priv extern service WinFileOpener {
     fn uninitialize() = "CoUninitialize"
     fn free(address: u64) = "CoTaskMemFree"
     fn enumerate(@ptr extension: [u16], filter: u32, mut object: u64) -> i32 = "SHAssocEnumHandlers"
-    fn create_item(@ptr path: [u16], context: u64, iid: ShellGuid, mut object: u64) -> i32 = "SHCreateItemFromParsingName"
-
 }
 
 priv extern service WinAssocVtable {
@@ -53,8 +37,6 @@ priv extern service WinAssocVtable {
     @indirect fn next(method: u64, object: u64, count: u32, mut handler: u64, mut fetched: u32) -> i32
     @indirect fn name(method: u64, object: u64, mut address: u64) -> i32
     @indirect fn status(method: u64, object: u64) -> i32
-    @indirect fn bind(method: u64, object: u64, context: u64, handler: ShellGuid, iid: ShellGuid, mut data: u64) -> i32
-    @indirect fn invoke(method: u64, object: u64, data: u64) -> i32
 }
 
 priv fn com_method(object: u64, slot: u64) -> u64 needs { std.Unsafe } {
@@ -108,7 +90,7 @@ priv fn next_handler(object: u64) -> Option<u64> needs { std.Unsafe, WinAssocVta
     .Some(handler)
 }
 
-priv fn windows_apps(path: str) -> Vec<OpenApp> needs { std.Unsafe, WinFileOpener, WinAssocVtable } fails { OpenError } {
+priv fn windows_apps(path: str) -> Vec<OpenApp> needs { std.Unsafe, WinFileOpener, WinAssocVtable, std.sys.Fs, WindowsDesktop } fails { OpenError } {
     let .Some(extension) = handler_extension(path) else { return [] }
     let initialized = WinFileOpener.initialize(0, 2) // COINIT_APARTMENTTHREADED
     if initialized < 0 { fail OpenError { message: "Windows application services are unavailable ($initialized)" } }
@@ -125,8 +107,15 @@ priv fn windows_apps(path: str) -> Vec<OpenApp> needs { std.Unsafe, WinFileOpene
         let label = handler_text(handler, GET_UI_NAME)
         if id.is_empty() || label.is_empty() || !seen.insert(std.text.ascii_lower_str(id)) { continue }
         let recommended = WinAssocVtable.status(com_method(handler, IS_RECOMMENDED), handler) == 0
-        let executable = if std.path.is_abs_in(.Windows, id) { id.clone() } else { "" }
-        apps.push(OpenApp { id, label, recommended, executable })
+        let model = if id.contains("!") { id.clone() } else { association_target(id, true) }
+        let activation_id = if model.contains("!") { model } else { "" }
+        let candidate = if std.path.is_abs_in(.Windows, id) { id.clone() } else { association_target(id, false) }
+        // Some associations name rundll32 or an Open With broker, not an app.
+        // Only offer a launch target we can explicitly address.
+        let executable = if activation_id.is_empty() { windows_executable(candidate) } else { "" }
+        if !executable.is_empty() || !activation_id.is_empty() {
+            apps.push(OpenApp { id, label, recommended, executable, activation_id })
+        }
     }
     apps.sort_by { a, b =>
         if a.recommended && !b.recommended { .Less }
@@ -136,51 +125,38 @@ priv fn windows_apps(path: str) -> Vec<OpenApp> needs { std.Unsafe, WinFileOpene
     apps
 }
 
-priv fn invoke_handler(handler: u64, path: str) needs { std.Unsafe, WinFileOpener, WinAssocVtable } fails { OpenError } {
-    let wide = try { std.path.OsPath.from_str(path).to_win32_wide()? } catch {
-        std.Malformed { .. } => fail OpenError { message: "The file path is not representable on Windows" },
-    }
-    let item: u64 = 0
-    let created = WinFileOpener.create_item(wide, 0, IID_SHELL_ITEM, mut item)
-    if created < 0 || item == 0 { fail OpenError { message: "Windows could not resolve the selected file ($created)" } }
-    defer com_release(item)
-    let data: u64 = 0
-    let bound = WinAssocVtable.bind(com_method(item, BIND_TO_HANDLER), item, 0, BHID_DATA_OBJECT, IID_DATA_OBJECT, mut data)
-    if bound < 0 || data == 0 { fail OpenError { message: "Windows could not prepare the selected file ($bound)" } }
-    defer com_release(data)
-    let code = WinAssocVtable.invoke(com_method(handler, INVOKE), handler, data)
-    if code != 0 { fail OpenError { message: "The selected application could not open the file ($code)" } }
+priv fn association_target(id: str, app_id: bool) -> str needs { WindowsDesktop } {
+    if !(std.os.target() is .Windows) || std.path.is_abs_in(.Windows, id) { return "" }
+    let input = std.sys.utf8_to_utf16_nul(id)
+    let out: [u16; 4096] = [0; 4096]
+    let result = WindowsDesktop.association(input, if app_id { 1 } else { 0 }, mut out, 4096)
+    if result != 0 { return "" }
+    for i in 0..out.len() { if out[i] == 0 { return std.utf16.utf16_to_utf8_lossy(out[..i]) } }
+    ""
 }
 
-priv fn windows_launch(path: str, app: OpenApp) needs { std.Unsafe, WinFileOpener, WinAssocVtable } fails { OpenError } {
-    let .Some(extension) = handler_extension(path) else { fail OpenError { message: "This file does not have an extension" } }
-    let initialized = WinFileOpener.initialize(0, 2)
-    if initialized < 0 { fail OpenError { message: "Windows application services are unavailable ($initialized)" } }
-    defer WinFileOpener.uninitialize()
-    let object = handler_enum(extension)?
-    if object != 0 {
-        defer com_release(object)
-        loop {
-            let .Some(handler) = next_handler(object)? else { break }
-            defer com_release(handler)
-            if std.text.eq_ignore_ascii_case(handler_text(handler, GET_NAME), app.id) {
-                invoke_handler(handler, path)?
-                return
-            }
-        }
-    }
-    fail OpenError { message: "This app is no longer registered for the file type; reopen the app list" }
+priv fn windows_executable(path: str) -> str needs { std.sys.Fs } {
+    if !local_program_path(path) { return "" }
+    let name = std.path.file_name_in(.Windows, path) ?? ""
+    if contains_folded(["rundll32.exe", "OpenWith.exe", "LaunchWinApp.exe", "ApplicationFrameHost.exe", "explorer.exe"], name) { return "" }
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { return "" }
+    if meta.kind is .File { path.clone() } else { "" }
 }
 
-pub layer FileOpener.Windows: FileOpener needs { WinFileOpener, WinAssocVtable, WinAppPaths, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub layer FileOpener.Windows: FileOpener needs { WinFileOpener, WinAssocVtable, WinAppPaths, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process, WindowsDesktop } {
     fn apps(path: str) -> Vec<OpenApp> fails { OpenError } { windows_apps(path)? }
     fn programs() -> Vec<OpenApp> { installed_programs() }
     fn launch(path: str, app: OpenApp) fails { OpenError } {
-        if app.direct {
-            if !local_program_path(app.executable) { fail OpenError { message: "The program must be a local executable with an absolute path" } }
-            launch_program(path, app.executable)?
+        if !app.activation_id.is_empty() && std.os.target() is .Windows {
+            let id = std.sys.utf8_to_utf16_nul(app.activation_id)
+            let file = std.path.OsPath.from_str(path).to_win32_wide() ?? std.sys.utf8_to_utf16_nul(path)
+            let status = WindowsDesktop.activate(id, file)
+            if status < 0 { fail OpenError { message: "The selected Windows app could not open this file ($status)" } }
+            return
         }
-        else { windows_launch(path, app)? }
+        let executable = windows_executable(app.executable)
+        if executable.is_empty() { fail OpenError { message: "This app has no usable executable; choose another program" } }
+        launch_program(path, executable)?
     }
 }
 

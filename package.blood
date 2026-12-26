@@ -1,13 +1,13 @@
 Package {
     name: "bloodhound"
-    version: "0.3.1"
+    version: "0.4.0"
     entry: "bloodhound.main"
     toolchain: "0.0.23"
     caps: [.Env, .Fs, .Stdio, .Tty, .Scheduler, .Process]
     ffi: Ffi {
-        symbols: ["hound_rename_new", "SHAssocEnumHandlers", "SHCreateItemFromParsingName", "CoInitializeEx", "CoUninitialize", "CoTaskMemFree", "RegOpenKeyExW", "RegEnumKeyExW", "RegGetValueW", "RegCloseKey", "@indirect"]
-        common: Link { c_sources: ["src/platform/rename.c"] }
-        windows: Link { libs: ["shell32", "ole32", "advapi32"] }
+        symbols: ["hound_rename_new", "hound_drives", "hound_copy_path", "hound_close_console", "hound_assoc_target", "hound_activate_document", "SHAssocEnumHandlers", "CoInitializeEx", "CoUninitialize", "CoTaskMemFree", "RegOpenKeyExW", "RegEnumKeyExW", "RegGetValueW", "RegCloseKey", "@indirect"]
+        common: Link { c_sources: ["src/platform/rename.c", "src/platform/windows_desktop.c"] }
+        windows: Link { libs: ["shell32", "ole32", "advapi32", "shlwapi", "user32"] }
     }
     deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
     grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]

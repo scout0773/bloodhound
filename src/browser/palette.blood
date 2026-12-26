@@ -6,17 +6,19 @@ priv enum PaletteAction {
     NewTab, NextTab, PreviousTab, CloseTab, Back, Forward,
     Bookmarks, Favorites, SaveBookmark, RemoveBookmark, History, ClearHistory, Retention,
     Mark, ClearMarks, Copy, Move, Rename, Duplicate, Delete, Trash, OperationReport, Git,
+    QuitTerminal, Drives, PreferredApps, SetPreferred, BatchCopy, BatchMove, BatchDuplicate, BatchDelete,
 }
 
 priv struct PaletteItem { label: str, action: PaletteAction }
 
-priv const PALETTE_ITEMS: [PaletteItem; 35] = [
+// Numbers are the positions in this table (starting at 1). Append new commands.
+priv const PALETTE_ITEMS: [PaletteItem; 43] = [
     .{ label: "Find files recursively", action: .Find },
     .{ label: "Search file contents", action: .Content },
     .{ label: "Find duplicate files by hash", action: .Duplicates },
     .{ label: "Inspect selection", action: .Inspect },
     .{ label: "Open with application", action: .OpenWith },
-    .{ label: "Pick selected path", action: .Pick },
+    .{ label: "Copy selected path to clipboard / export", action: .Pick },
     .{ label: "Filter current directory", action: .Filter },
     .{ label: "New tab", action: .NewTab },
     .{ label: "Next tab", action: .NextTab },
@@ -34,11 +36,11 @@ priv const PALETTE_ITEMS: [PaletteItem; 35] = [
     .{ label: "Set history retention", action: .Retention },
     .{ label: "Mark or unmark selection for batch operations", action: .Mark },
     .{ label: "Clear marked paths", action: .ClearMarks },
-    .{ label: "Copy files or directories", action: .Copy },
-    .{ label: "Move files or directories", action: .Move },
+    .{ label: "Copy selected file or directory", action: .Copy },
+    .{ label: "Move selected file or directory", action: .Move },
     .{ label: "Rename file or directory", action: .Rename },
-    .{ label: "Duplicate files or directories", action: .Duplicate },
-    .{ label: "Delete to recoverable storage", action: .Delete },
+    .{ label: "Duplicate selected file or directory", action: .Duplicate },
+    .{ label: "Delete selected item to recoverable storage", action: .Delete },
     .{ label: "Restore deleted items in this directory", action: .Trash },
     .{ label: "Show last file operation results", action: .OperationReport },
     .{ label: "Toggle Git status badges", action: .Git },
@@ -46,17 +48,25 @@ priv const PALETTE_ITEMS: [PaletteItem; 35] = [
     .{ label: "Refresh directory and Git status", action: .Refresh },
     .{ label: "Show keyboard help", action: .Help },
     .{ label: "Quit Bloodhound", action: .Quit },
+    .{ label: "Close terminal and Bloodhound", action: .QuitTerminal },
+    .{ label: "Switch drive or starting location", action: .Drives },
+    .{ label: "Manage preferred apps by file type", action: .PreferredApps },
+    .{ label: "Set preferred app for selected file type", action: .SetPreferred },
+    .{ label: "Batch copy marked items", action: .BatchCopy },
+    .{ label: "Batch move marked items", action: .BatchMove },
+    .{ label: "Batch duplicate marked items", action: .BatchDuplicate },
+    .{ label: "Batch delete marked items", action: .BatchDelete },
 ]
 
 @derive(Copy)
-priv enum PanelMode { Commands, Bookmarks, Favorites, History, Trash, Report }
-priv struct PanelRow { label: str, value: str = "", action: PaletteAction = .Quit }
+priv enum PanelMode { Commands, Bookmarks, Favorites, History, Trash, Report, Drives, PreferredApps }
+priv struct PanelRow { label: str, value: str = "", action: PaletteAction = .Quit, number: u64 = 0 }
 priv struct Panel { mode: PanelMode, rows: Vec<PanelRow>, text: str = "", selected: u64 = 0, notice: str = "" }
 
 @derive(Copy)
 priv enum PromptKind {
     NewTab, BookmarkName, Favorite, Shortcut, RemoveBookmark, ClearHistory, Retention,
-    Destination, ConfirmTransfer,
+    Destination, ConfirmTransfer, CloseTerminal, RemovePreferredApp,
 }
 
 priv struct Prompt {
@@ -78,14 +88,20 @@ priv fn panel_title(mode: PanelMode) -> str {
     match mode {
         .Commands => "Command palette", .Bookmarks => "Bookmarks", .Favorites => "Favorite bookmarks",
         .History => "Recent files and navigation", .Trash => "Recently deleted here", .Report => "File operation results",
+        .Drives => "Choose a drive or location", .PreferredApps => "Preferred apps",
     }
 }
 
 priv fn panel_matches(panel: Panel) -> Vec<u64> {
     let matches: Vec<u64> = []
+    let number: Option<u64> = try std.num.parse_u64(panel.text.trim())
     let terms = panel.text.trim().split(" ")
     for i in 0..panel.rows.len() {
         let row = panel.rows[i]
+        if panel.mode is .Commands && number is .Some(id) {
+            if row.number == id { matches.push(i) }
+            continue
+        }
         if (terms.all { term => matches_text(row.label, term) || matches_text(row.value, term) }) { matches.push(i) }
     }
     matches
@@ -99,14 +115,16 @@ priv fn draw_panel(panel: Panel, rows: u64, mut v: tui.View<PickerUpdate>) {
         v.text(" Search: ${display_path(panel.text)}", .{ width: .Fill, bold: true })
         v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
             for i in first..std.num.min(matches.len(), first + rows) {
-                let label = panel.rows[matches[i]].label
+                let row = panel.rows[matches[i]]
+                let label = if row.number == 0 { row.label.clone() } else { "${row.number}  ${row.label}" }
                 let mark = if i == panel.selected { ">" } else { " " }
                 v.text("$mark ${display_path(label)}", .{ width: .Fill, reverse: i == panel.selected })
             }
             if matches.is_empty() { v.text(" No matching entries", .{ width: .Fill, dim: true }) }
         }
         v.text(" ${display_path(panel.notice)}", .{ width: .Fill, bold: true })
-        let keys = if panel.mode is .Report { "Type to filter  ↑↓ Scroll  Esc back" }
+        let keys = if panel.mode is .Commands { "Type a name or number  ↑↓ Select  Enter run  Esc back" }
+            else if panel.mode is .Report { "Type to filter  ↑↓ Scroll  Esc back" }
             else { "Type to filter  ↑↓ Select  Enter choose  Esc back" }
         v.text(" $keys", .{ width: .Fill, dim: true })
     }
@@ -129,8 +147,41 @@ priv fn draw_prompt(prompt: Prompt, mut v: tui.View<PickerUpdate>) {
 
 priv fn show_commands(mut screen: BrowseScreen) {
     let rows: Vec<PanelRow> = []
-    for entry in PALETTE_ITEMS { rows.push(PanelRow { label: entry.label.clone(), action: entry.action }) }
-    screen.panel = .Some(Panel { mode: .Commands, rows })
+    let marked = screen.browser.marks.len()
+    // Put available batch actions at the top without changing their numbers.
+    for i in 0..PALETTE_ITEMS.len() {
+        let entry = PALETTE_ITEMS[i]
+        if marked > 0 && batch_action(entry.action) { rows.push(PanelRow { label: entry.label.clone(), action: entry.action, number: i + 1 }) }
+    }
+    for i in 0..PALETTE_ITEMS.len() {
+        let entry = PALETTE_ITEMS[i]
+        if batch_action(entry.action) || (marked == 0 && entry.action is .ClearMarks) { continue }
+        rows.push(PanelRow { label: entry.label.clone(), action: entry.action, number: i + 1 })
+    }
+    let notice = if marked == 0 { "Mark files with Space to show batch actions" } else { "$marked marked · batch actions first" }
+    screen.panel = .Some(Panel { mode: .Commands, rows, notice })
+}
+
+priv fn batch_action(action: PaletteAction) -> bool { action is .BatchCopy | .BatchMove | .BatchDuplicate | .BatchDelete }
+
+priv fn show_drives(mut screen: BrowseScreen) {
+    let current = screen.browser.directory.path.clone()
+    let rows: Vec<PanelRow> = [PanelRow { label: "Current folder · $current", value: current }]
+    for path in screen.drives { rows.push(PanelRow { label: path.clone(), value: path.clone() }) }
+    if screen.drives.is_empty() { rows.push(PanelRow { label: "Filesystem root /", value: "/" }) }
+    screen.panel = .Some(Panel { mode: .Drives, rows })
+}
+
+priv fn show_preferred_apps(mut screen: BrowseScreen) needs { std.sys.Fs } {
+    let notice = reload_workspace(mut screen)
+    let rows: Vec<PanelRow> = []
+    for item in screen.workspace.preferred_apps {
+        rows.push(PanelRow { label: ".${item.extension}  ·  ${item.label}", value: item.extension.clone() })
+    }
+    if notice.is_empty() {
+        notice = if rows.is_empty() { "No preferences. Use F2 in Open with to save one." } else { "Enter to remove a preference" }
+    }
+    screen.panel = .Some(Panel { mode: .PreferredApps, rows, notice })
 }
 
 priv fn reload_workspace(mut screen: BrowseScreen) -> str needs { std.sys.Fs } {
@@ -141,6 +192,7 @@ priv fn reload_workspace(mut screen: BrowseScreen) -> str needs { std.sys.Fs } {
 
 priv enum WorkspaceChange {
     Record { path: str, kind: VisitKind }, Save(Bookmark), Remove(str), Clear, Retain(u64),
+    SaveApp(PreferredApp), RemoveApp(str),
 }
 
 priv fn apply_workspace_change(mut state: Workspace, change: WorkspaceChange) fails { InvalidArgument } {
@@ -150,6 +202,11 @@ priv fn apply_workspace_change(mut state: Workspace, change: WorkspaceChange) fa
         .Remove(name) => remove_bookmark(mut state, name)?,
         .Clear => state.history.clear(),
         .Retain(count) => set_retention(mut state, count)?,
+        .SaveApp(item) => {
+            remove_preferred_app(mut state, item.extension)
+            state.preferred_apps.push(item.clone())
+        },
+        .RemoveApp(ext) => remove_preferred_app(mut state, ext),
     }
 }
 
@@ -210,7 +267,7 @@ priv fn visit_location(mut screen: BrowseScreen, path: str) needs { std.sys.Fs }
     else if meta.kind is .File {
         if !Browser.focus_file(mut screen.browser, path) { return }
         record_file_visit(mut screen, path)
-        screen.menu = .Some(FileMenu { path: path.clone() })
+        screen.menu = .Some(FileMenu { path: path.clone(), exporting: screen.pick_to.is_some() })
     }
 }
 
@@ -282,6 +339,19 @@ priv fn run_palette_action(mut screen: BrowseScreen, action: PaletteAction) -> t
             if !screen.operation_running { return .Quit }
             screen.browser.status = "Wait for the current file operation to finish"
         },
+        .QuitTerminal => {
+            if screen.operation_running { screen.browser.status = "Wait for the current file operation to finish" }
+            else { screen.prompt = .Some(Prompt { kind: .CloseTerminal, title: "Type YES to close this terminal session" }) }
+        },
+        .Drives => show_drives(mut screen),
+        .PreferredApps => show_preferred_apps(mut screen),
+        .SetPreferred => {
+            if document_extension(path).is_empty() { screen.browser.status = "Select a file with an extension" }
+            else {
+                screen.menu = .Some(FileMenu { path: path.clone(), exporting: screen.pick_to.is_some() })
+                screen.app_action = .Some(.List { path: path.clone(), choosing_default: true })
+            }
+        },
         .Help => screen.help = true,
         .Filter => screen.editing = true,
         .Find => start_finder(mut screen, .Names),
@@ -291,8 +361,8 @@ priv fn run_palette_action(mut screen: BrowseScreen, action: PaletteAction) -> t
         .Pick => { if !path.is_empty() && (try std.sys.Fs.lstat(path)).is_ok() { return choose_path(mut screen, path) } },
         .OpenWith => {
             if !path.is_empty() {
-                screen.menu = .Some(FileMenu { path: path.clone() })
-                screen.app_action = .Some(.List(path.clone()))
+                screen.menu = .Some(FileMenu { path: path.clone(), exporting: screen.pick_to.is_some() })
+                screen.app_action = .Some(.List { path: path.clone() })
             }
         },
         .Parent => Browser.parent(mut screen.browser),
@@ -322,11 +392,11 @@ priv fn run_palette_action(mut screen: BrowseScreen, action: PaletteAction) -> t
         .Git => { screen.git_enabled = !screen.git_enabled; screen.git_path = "" },
         .Mark => toggle_mark(mut screen),
         .ClearMarks => screen.browser.marks = Set.new<str>(),
-        .Copy => prepare_operation(mut screen, .Copy, path),
-        .Move => prepare_operation(mut screen, .Move, path),
-        .Rename => prepare_operation(mut screen, .Rename, path),
-        .Duplicate => prepare_operation(mut screen, .Duplicate, path),
-        .Delete => prepare_operation(mut screen, .Delete, path),
+        .Copy | .BatchCopy => prepare_operation(mut screen, .Copy, path, batch_action(action)),
+        .Move | .BatchMove => prepare_operation(mut screen, .Move, path, batch_action(action)),
+        .Rename => prepare_operation(mut screen, .Rename, path, false),
+        .Duplicate | .BatchDuplicate => prepare_operation(mut screen, .Duplicate, path, batch_action(action)),
+        .Delete | .BatchDelete => prepare_operation(mut screen, .Delete, path, batch_action(action)),
     }
     .Redraw
 }
@@ -344,8 +414,17 @@ priv fn panel_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) -
     } else if key_is(ev, terminal.KEY_ENTER) && !matches.is_empty() && !(panel.mode is .Report) {
         let row = panel.rows[matches[panel.selected]]
         if panel.mode is .Commands { return run_palette_action(mut screen, row.action) }
-        if panel.mode is .Trash { prepare_operation(mut screen, .Restore, row.value) }
-        else { visit_location(mut screen, row.value) }
+        if panel.mode is .Trash { prepare_operation(mut screen, .Restore, row.value, false) }
+        else if panel.mode is .PreferredApps {
+            screen.prompt = .Some(Prompt { kind: .RemovePreferredApp, title: "Type YES to remove the .${row.value} preference", name: row.value.clone() })
+        }
+        else {
+            visit_location(mut screen, row.value)
+            if panel.mode is .Drives && !screen.browser.status.is_empty() {
+                panel.notice = screen.browser.status.clone()
+                screen.panel = .Some(move panel)
+            }
+        }
         return .Redraw
     } else if edit_term(panel.text, ev, input) is .Some(text) {
         panel.text = move text

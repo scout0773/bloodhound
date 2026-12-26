@@ -78,7 +78,7 @@ hound --find README .
 hound --tab src --tab packaging --palette .
 ```
 
-The browser starts in the current directory if you omit the path. Folders appear first, and filtering searches the current directory's names as you type. The starting directory is not a sandbox; you can navigate to its parent.
+On Windows, bare `hound` shows a drive picker when multiple drives are available. Choose a drive or **Current folder**, or press `Esc` to stay where you started. An explicit directory, including `hound .`, skips the startup picker. Press `d` from the file listing to switch drives, or open one directly with `hound 'D:\'`.
 
 | Key | Action |
 | --- | --- |
@@ -96,14 +96,27 @@ The browser starts in the current directory if you omit the path. Folders appear
 | `b` / `Shift+B` / `1`–`9` | List bookmarks / save a bookmark / jump to an assigned bookmark |
 | `Shift+H` | Search recent directories, viewed files, and opened files |
 | `Space` | Mark or unmark items for a batch operation; look for `[x]` and the count in the footer |
-| `p` | Pick the selected file or directory |
+| `p` | Copy the selected path to the clipboard, or export when started with `--pick-to` |
+| `o` / `d` | Open with another app / switch drive or location |
 | `.` / `r` | Toggle hidden entries / refresh the listing |
 | `?` | Show the keyboard guide |
 | `q` / `Ctrl+C` | Exit without picking a path |
 
-Picking prints the absolute path after the browser restores the terminal. For shell workflows, `--pick-to FILE` writes the selection to a new UTF-8 file instead; it refuses to overwrite an existing file. Quitting without a selection creates no file. The browser needs interactive stdin and stdout; keep it out of pipelines and use `search` for piped results.
+Path copying keeps Bloodhound open. Windows uses the system clipboard; macOS and Linux send a clipboard request (OSC 52) to compatible terminals. For shell workflows, `--pick-to FILE` makes `p` export the selection to a new UTF-8 file and quit. It refuses to overwrite an existing file. Quitting without a selection creates no file. Use `hound search` for piped results.
 
-**File actions:** press `Enter` on a file for **Open with…** (`o`), **Pick path** (`p`), or **Inspect / preview** (`v`). Press `:` from the action menu or search results to run another action on that file. Open with starts with apps Windows recommends for the extension. Type an app or executable name to fuzzy-search those apps, Windows App Paths registrations, and `.exe` files in local, absolute `PATH` directories. For example, `Z` or `Zd` can find `Zed.exe` even for a file type Zed hasn't registered. `[program]` results may not support the file type. The selected executable's absolute path appears below the list when available. Use arrows to select, `Enter` to open, or `Esc` to go back. Bloodhound leaves default associations alone. Native executable and shell-link files cannot be opened as documents.
+**Command numbers:** Type an action name or its number in the palette, then press `Enter`. Numbers stay the same when you filter or mark entries. `35` quits Bloodhound; `36` requests closing the terminal after you type `YES`. The latter can close a standalone Windows console. For Windows Terminal or Unix shells, launch Bloodhound with `--terminal-exit` and have the shell exit only when Bloodhound returns `36`:
+
+```powershell
+hound --terminal-exit
+if ($LASTEXITCODE -eq 36) { exit }
+```
+
+```sh
+hound --terminal-exit
+[ "$?" -ne 36 ] || exit
+```
+
+**Open with:** press `o` on a file, or `Enter` to show its file actions. On Windows, Bloodhound launches the selected executable or activates the selected packaged app directly. It lists registered apps it can launch explicitly; type to search additional programs on `PATH` and in Windows App Paths. Press `Enter` to open or `F2` to remember an app for the file extension. After that, `Enter` on a file of that type opens the preferred app; `o` still lets you choose another. Use palette command `38` to view or remove preferences, or `39` to set one for the selected file type. Preferences affect Bloodhound only and are stored with bookmarks and history. Native executables and shell links cannot be opened as documents.
 
 On macOS, Open with offers the default macOS app through `/usr/bin/open`. On Linux, it offers the default desktop app when `xdg-open` is installed. On both, typing searches executable programs in absolute `PATH` directories. The default desktop option requires a graphical session; browsing, previewing, and search also work in an ordinary terminal without one.
 
@@ -113,7 +126,7 @@ On macOS, Open with offers the default macOS app through `/usr/bin/open`. On Lin
 
 **Tabs and history:** each tab keeps its own directory, selection, scroll position, filter, recursive query, and back/forward history. Tabs last for the session. Bookmarks and recent history are shared across sessions and the CLI. To bookmark an entry, press `Shift+B`, supply a name, and optionally choose favorite status and a digit. A blank name bookmarks the current directory under its folder name. Use the palette to list favorites, remove a bookmark, search or clear history, or set retention (default 200, maximum 1000, `0` disables recording). State lives in `%LOCALAPPDATA%\bloodhound\workspace.json` on Windows and `$XDG_STATE_HOME/bloodhound/workspace.json` or `~/.local/state/bloodhound/workspace.json` elsewhere. Set `BLOODHOUND_STATE_DIR` to an absolute directory to override the location.
 
-**File operations:** mark entries with `Space`, then choose Copy, Move, Duplicate, or Delete in the palette. Rename applies to the highlighted entry. Browser destination paths are relative to the current directory unless absolute. An existing directory receives each source under its original name. Bloodhound reports progress per item; type `YES` to replace an existing regular file or delete. Existing directories and links are never overwritten. Moves use a filesystem rename and require source and destination on the same volume. Directory copies decline trees containing links, special entries, or non-UTF-8 names. A batch can partially succeed; the results list identifies each failure.
+**File operations:** mark entries with `Space`, then press `:`. **Batch Copy, Move, Duplicate, and Delete** (commands `40`–`43`) appear at the top of the palette while anything is marked. The other file operations act on the highlighted entry. Marked entries show `[x]`, and the footer shows the count in both the browser and search results. Browser destination paths are relative to the current directory unless absolute. An existing directory receives each source under its original name. Bloodhound reports progress per item; type `YES` to replace an existing regular file or delete. Existing directories and links are never overwritten. Moves use a filesystem rename and require source and destination on the same volume. Directory copies decline trees containing links, special entries, or non-UTF-8 names. A batch can partially succeed; the results list identifies each failure.
 
 **Recovery:** Delete moves each item to a reserved `.bloodhound-trash.blood-tmp-*` directory beside its original location. Use **Restore deleted items in this directory** from the original parent, or pass the `data` path printed by `hound delete --yes` to `hound restore`. Restore refuses to replace a newly created item at the original path. These recovery folders use disk space until restored or removed manually; there is no automatic expiry.
 

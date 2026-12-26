@@ -170,14 +170,14 @@ test "help and version are successful informational commands" {
         assert !output.contains("\n  browse\n")
         assert output.contains("--exclude-dir")
         assert output.contains("--pick-to")
-        assert output.contains("Bloodhound 0.3.1")
+        assert output.contains("Bloodhound 0.4.0")
     }
 }
 
 test "bare hound opens the browser in the current folder" {
     provide { std.sys.Stdio.Capture } {
         let .Some(.Browse(args)) = parse_command([])? else { assert false; return }
-        assert args.root == "."
+        assert args.root.is_none()
         assert !args.hidden.on
         assert args.find is .None
         assert args.pick_to is .None

@@ -8,12 +8,16 @@ priv struct AppMenu {
     matches: Vec<AppMatch> = [],
     selected: u64 = 0,
     notice: str = "",
+    preferred: str = "",
+    choosing_default: bool = false,
 }
 
 priv enum AppAction {
-    List(str),
+    List { path: str, choosing_default: bool = false },
     Discover,
     Launch { path: str, app: OpenApp },
+    Preferred(str),
+    Save { path: str, app: OpenApp },
 }
 
 @derive(Copy, Eq, Ord)
@@ -63,14 +67,14 @@ priv fn draw_app_menu(menu: AppMenu, mut v: tui.View<PickerUpdate>) {
     let count = menu.matches.len()
     let location = if count > 0 {
         let selected = matched_app(menu, menu.selected)
-        if selected.executable.is_empty() { "Windows did not expose an executable path" } else { display_path(selected.executable) }
+        if selected.executable.is_empty() { display_path(selected.activation_id) } else { display_path(selected.executable) }
     } else { "No matching apps" }
     let width = v.cols.to_u64()
     let path_rows = std.num.min(1 + std.text.str_width(location) / width, v.rows.to_u64() - 6)
     let rows = v.rows.to_u64() - 5 - path_rows
     let first = if menu.selected >= rows { menu.selected - rows + 1 } else { 0 }
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        draw_header("Open with", mut v)
+        draw_header(if menu.choosing_default { "Choose preferred app" } else { "Open with" }, mut v)
         v.text(" ${display_path(menu.path)}", .{ width: .Fill, cut: .Left, dim: true })
         let query = if menu.query.is_empty() { "Type an app name to search" } else { display_path(menu.query) }
         v.text(" Search: $query", .{ width: .Fill, bold: true })
@@ -79,14 +83,14 @@ priv fn draw_app_menu(menu: AppMenu, mut v: tui.View<PickerUpdate>) {
                 let app = matched_app(menu, i)
                 let selected = i == menu.selected
                 let mark: str = if selected { ">" } else { " " }
-                let suffix: str = if app.direct { "  [program]" } else if app.recommended { "  [recommended]" } else { "" }
+                let suffix: str = if menu.preferred == app.id { "  [preferred]" } else if app.direct { "  [program]" } else if app.recommended { "  [recommended]" } else { "" }
                 v.text("$mark ${display_path(app.label)}$suffix", .{ width: .Fill, reverse: selected })
             }
         }
         v.text(" $location", .{ width: .Fill, height: .Fixed(path_rows.to_u16()), wrap: true })
         let notice = if menu.notice.is_empty() { "$count apps" } else { display_path(menu.notice) }
         v.text(" $notice", .{ width: .Fill })
-        v.text(" ↑↓ Select  Enter open  Esc back", .{ width: .Fill, dim: true })
+        v.text(if menu.choosing_default { " ↑↓ Select  Enter save  Esc back" } else { " ↑↓ Select  Enter open  F2 remember  Esc back" }, .{ width: .Fill, dim: true })
     }
 }
 
@@ -94,6 +98,7 @@ priv fn app_menu_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]
     let .Some(menu) = std.mem.take(mut screen.app_menu) else { return .None }
     if key_is(ev, terminal.KEY_ESCAPE) { return .Redraw }
     let count = menu.matches.len()
+    let remember = key_is(ev, terminal.KEY_F1 + 1)
     if key_is(ev, terminal.KEY_UP) || key_is(ev, terminal.KEY_PAGE_UP) || key_is(ev, terminal.KEY_HOME) {
         let step = if key_is(ev, terminal.KEY_HOME) { menu.selected }
             else if key_is(ev, terminal.KEY_PAGE_UP) { screen.rows } else { 1 }
@@ -105,8 +110,10 @@ priv fn app_menu_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]
                 else if key_is(ev, terminal.KEY_PAGE_DOWN) { screen.rows } else { 1 }
             menu.selected += std.num.min(step, remaining)
         }
-    } else if key_is(ev, terminal.KEY_ENTER) && count > 0 {
-        screen.app_action = .Some(.Launch { path: menu.path.clone(), app: matched_app(menu, menu.selected) })
+    } else if (key_is(ev, terminal.KEY_ENTER) || remember) && count > 0 {
+        let app = matched_app(menu, menu.selected)
+        if menu.choosing_default || remember { screen.app_action = .Some(.Save { path: menu.path.clone(), app }) }
+        else { screen.app_action = .Some(.Launch { path: menu.path.clone(), app }) }
     } else if edit_term(menu.query, ev, input) is .Some(query) {
         menu.query = move query
         menu.notice = ""
@@ -132,15 +139,18 @@ priv fn check_open_file(path: str) needs { std.sys.Fs } fails { OpenError } {
 priv fn apply_app_action(mut screen: BrowseScreen) needs { std.sys.Fs, FileOpener } {
     let .Some(action) = std.mem.take(mut screen.app_action) else { return }
     match move action {
-        .List(path) => {
-            let menu = AppMenu { path }
+        .List { path, choosing_default } => {
+            let menu = AppMenu { path, choosing_default }
+            let workspace_notice = reload_workspace(mut screen)
+            if preferred_app(screen.workspace, menu.path) is .Some(saved) { menu.preferred = saved.id.clone() }
             try {
                 check_open_file(menu.path)?
                 menu.apps = FileOpener.apps(menu.path)?
-                if menu.apps.is_empty() { menu.notice = "No registered apps for this file type" }
+                if menu.apps.is_empty() { menu.notice = "No directly launchable registered apps. Type a program name." }
             } catch {
                 OpenError { message } => menu.notice = message,
             }
+            if !workspace_notice.is_empty() && menu.notice.is_empty() { menu.notice = move workspace_notice }
             filter_apps(mut menu)
             screen.app_menu = .Some(move menu)
         },
@@ -164,5 +174,37 @@ priv fn apply_app_action(mut screen: BrowseScreen) needs { std.sys.Fs, FileOpene
                 screen.app_menu = .Some(AppMenu { notice: outcome, ..menu })
             }
         },
+        .Save { path, app } => {
+            let ext = document_extension(path)
+            let notice = if ext.is_empty() { "Preferred apps require a file extension" } else {
+                let error = change_workspace(mut screen, .SaveApp(PreferredApp {
+                    extension: ext.clone(), id: app.id.clone(), label: app.label.clone(), executable: app.executable.clone(), direct: app.direct,
+                }))
+                if error.is_empty() { "Saved ${app.label} for .$ext" } else { error }
+            }
+            if screen.app_menu is .Some(menu) {
+                let preferred = if preferred_app(screen.workspace, path) is .Some(saved) { saved.id.clone() } else { menu.preferred.clone() }
+                screen.app_menu = .Some(AppMenu { notice, preferred, ..menu })
+            }
+        },
+        .Preferred(path) => {
+            let .Some(saved) = preferred_app(screen.workspace, path) else { return }
+            try {
+                check_open_file(path)?
+                let app = if saved.direct { OpenApp { id: saved.id.clone(), label: saved.label.clone(), executable: saved.executable.clone(), direct: true } }
+                    else { find_registered_app(path, saved.id)? }
+                FileOpener.launch(path, app)?
+                record_visit(mut screen, path, .Opened)
+                screen.menu = .None
+                screen.browser.status = "Sent to ${app.label}"
+            } catch {
+                OpenError { message } => screen.menu = .Some(FileMenu { path: path.clone(), status: "Preferred app: $message", exporting: screen.pick_to.is_some() }),
+            }
+        },
     }
+}
+
+priv fn find_registered_app(path: str, id: str) -> OpenApp needs { FileOpener } fails { OpenError } {
+    for app in FileOpener.apps(path)? { if app.id == id { return app.clone() } }
+    fail OpenError { message: "App no longer available; choose another with Open with" }
 }

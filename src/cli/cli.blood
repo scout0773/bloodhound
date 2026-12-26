@@ -32,8 +32,10 @@ pub struct BrowseArgs {
     tab: Vec<str>,
     @cli.Command(help: "Start with the command palette open")
     palette: cli.Toggle,
-    @cli.Command(positional: true, value_name: "ROOT", default: ".")
-    root: str,
+    @cli.Command(help: "Request terminal closure with exit code 36 for a shell wrapper")
+    terminal_exit: cli.Toggle,
+    @cli.Command(positional: true, value_name: "ROOT")
+    root: Option<str>,
 }
 
 @derive(cli.Command)
@@ -140,7 +142,7 @@ priv fn run_search(args: SearchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio }
 
 pub fn parse_command(args: Vec<str>) -> Option<Command> needs { std.sys.Stdio } fails { CliExit } {
     try {
-        .Some(cli.parse_versioned<Command>("hound", "Bloodhound 0.3.1", args)?)
+        .Some(cli.parse_versioned<Command>("hound", "Bloodhound 0.4.0", args)?)
     } catch {
         cli.Usage { kind, message, code, .. } => {
             if kind is .Error {

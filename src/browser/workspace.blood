@@ -10,10 +10,31 @@ priv enum VisitKind { Directory, File, Opened }
 priv struct Visit { path: str, kind: VisitKind }
 
 @derive(std.Json)
+priv struct PreferredApp { extension: str, id: str, label: str, executable: str = "", direct: bool = false }
+
+@derive(std.Json)
 priv struct Workspace {
     bookmarks: Vec<Bookmark> = [],
     history: Vec<Visit> = [],
     retention: u64 = 200,
+    preferred_apps: Vec<PreferredApp> = [],
+}
+
+priv fn document_extension(path: str) -> str {
+    std.text.ascii_lower_str(std.path.extension_in(std.path.host_flavor(), path) ?? "")
+}
+
+priv fn preferred_app(state: Workspace, path: str) -> Option<PreferredApp> {
+    let ext = document_extension(path)
+    if ext.is_empty() { return .None }
+    for item in state.preferred_apps { if item.extension == ext { return .Some(item.clone()) } }
+    .None
+}
+
+priv fn remove_preferred_app(mut state: Workspace, ext: str) {
+    let keep: Vec<PreferredApp> = []
+    for item in state.preferred_apps { if item.extension != ext { keep.push(item.clone()) } }
+    state.preferred_apps = move keep
 }
 
 priv fn workspace_path() -> str needs { std.sys.Env } {

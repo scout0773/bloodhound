@@ -108,6 +108,67 @@ test "mark feedback is visible in directory and search lists" {
     }
 }
 
+test "command numbers remain stable and batch operations require marks" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        assert press(mut screen, ':') is .Redraw
+        let .Some(before) = screen.panel.clone() else { assert false; return }
+        assert !(before.rows.any { entry => entry.number == 40 })
+        before.text = "35"
+        let matches = panel_matches(before)
+        assert matches.len() == 1 && before.rows[matches[0]].action is .Quit
+        assert press(mut screen, terminal.KEY_ESCAPE) is .Redraw
+        assert press(mut screen, ' ') is .Redraw
+        assert press(mut screen, ':') is .Redraw
+        let .Some(after) = screen.panel.clone() else { assert false; return }
+        assert after.rows[0].number == 40
+        assert after.rows[0].action is .BatchCopy
+        after.text = "quit bloodhound"
+        let matches = panel_matches(after)
+        assert matches.len() == 1 && after.rows[matches[0]].number == 35
+        assert press(mut screen, '4') is .Redraw
+        assert press(mut screen, '0') is .Redraw
+        assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+        let .Some(prompt) = screen.prompt else { assert false; return }
+        assert prompt.paths.len() == 1 && prompt.paths[0].ends_with("build")
+    }
+}
+
+test "unscripted path copy keeps the browser open and terminal closure requires confirmation" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        assert press(mut screen, 'p') is .Redraw
+        assert screen.picked.is_none()
+        assert (screen.clipboard ?? "").ends_with("build")
+        assert run_palette_action(mut screen, .QuitTerminal) is .Redraw
+        assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+        assert !screen.close_terminal
+        for c in "YES".chars() { assert press(mut screen, c) is .Redraw }
+        assert press(mut screen, terminal.KEY_ENTER) is .Quit
+        assert screen.close_terminal
+    }
+}
+
+test "preferred apps keep legacy workspace data and normalize file extensions" {
+    let state = std.json.decode<Workspace>("{\"bookmarks\":[],\"history\":[],\"retention\":55}")?
+    assert state.retention == 55
+    assert state.preferred_apps.is_empty()
+    apply_workspace_change(mut state, .SaveApp(PreferredApp { extension: "mp3", id: "player", label: "Player" }))?
+    let .Some(app) = preferred_app(state, "Audio.MP3") else { assert false; return }
+    assert app.id == "player"
+    apply_workspace_change(mut state, .RemoveApp("mp3"))?
+    assert preferred_app(state, "Audio.MP3").is_none()
+}
+
+test "drive masks list only mounted drive letters" {
+    let drives = drive_roots((1u32 << 2) | (1u32 << 8))
+    assert drives.len() == 2
+    assert drives[0] == "C:\\"
+    assert drives[1] == "I:\\"
+}
+
 test "workspace persistence shares named favorites and enforces retention" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.test.TempDir.with_prefix("hound-workspace-test")?

@@ -82,6 +82,6 @@ test "hound accepts browser options directly and keeps the supplied root" {
         let command = parse_command(["--find", "main file", "C:\\Work Tree"])?
         let .Some(.Browse(args)) = command else { assert false; return }
         assert (args.find ?? "") == "main file"
-        assert args.root == "C:\\Work Tree"
+        assert (args.root ?? "") == "C:\\Work Tree"
     }
 }

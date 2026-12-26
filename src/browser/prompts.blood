@@ -4,15 +4,15 @@ priv fn browser_operand(screen: BrowseScreen, input: str) -> str {
     host_join(screen.browser.directory.path, input)
 }
 
-priv fn prepare_operation(mut screen: BrowseScreen, op: FileOperation, path: str) needs { std.sys.Fs } {
+priv fn prepare_operation(mut screen: BrowseScreen, op: FileOperation, path: str, batch: bool) needs { std.sys.Fs } {
     if screen.operation_running { screen.browser.status = "A file operation is already running"; return }
-    let paths: Vec<str> = if op is .Rename | .Restore || screen.browser.marks.len() == 0 {
+    let paths: Vec<str> = if !batch {
         if path.is_empty() { [] } else { [path.clone()] }
     } else { screen.browser.marks.items_view().to_vec() }
     if paths.is_empty() { screen.browser.status = "Select an entry first"; return }
     let label = file_operation_label(op)
     if op is .Copy | .Move | .Rename {
-        let title = if op is .Rename { "Rename: new leaf name" } else { "$label: destination path (relative to this directory)" }
+        let title = if op is .Rename { "Rename: new leaf name" } else { "$label ${paths.len()} item(s): destination path" }
         let text = if op is .Rename { std.path.file_name_in(std.path.host_flavor(), paths[0]) ?? "" } else { "" }
         screen.prompt = .Some(Prompt { kind: .Destination, title, text, op, paths })
     } else {
@@ -121,6 +121,16 @@ priv fn accept_prompt(mut screen: BrowseScreen, mut prompt: Prompt) -> bool need
             queue_operation(mut screen, prompt.op, std.mem.take(mut prompt.plan))
             return true
         },
+        .CloseTerminal => {
+            if text != "YES" { prompt.notice = "Type YES to confirm"; return false }
+            screen.close_terminal = true
+            return true
+        },
+        .RemovePreferredApp => {
+            if text != "YES" { prompt.notice = "Type YES to confirm"; return false }
+            prompt.notice = change_workspace(mut screen, .RemoveApp(prompt.name.clone()))
+            if prompt.notice.is_empty() { show_preferred_apps(mut screen) }
+        },
     }
     prompt.notice.is_empty()
 }
@@ -129,7 +139,7 @@ priv fn prompt_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) 
     let .Some(prompt) = std.mem.take(mut screen.prompt) else { return .None }
     if key_is(ev, terminal.KEY_ESCAPE) { return .Redraw }
     if key_is(ev, terminal.KEY_ENTER) {
-        if accept_prompt(mut screen, mut prompt) { return .Redraw }
+        if accept_prompt(mut screen, mut prompt) { return if screen.close_terminal { .Quit } else { .Redraw } }
     } else if key_is(ev, terminal.KEY_UP) {
         if prompt.first > 0 { prompt.first -= 1 }
     } else if key_is(ev, terminal.KEY_DOWN) {

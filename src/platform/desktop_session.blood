@@ -1,0 +1,38 @@
+namespace bloodhound
+
+priv extern service WindowsDesktop {
+    fn drives() -> u32 = "hound_drives"
+    fn copy_path(@ptr text: [u16]) -> i32 = "hound_copy_path"
+    fn close_console() -> i32 = "hound_close_console"
+    fn association(@ptr id: [u16], app_id: i32, @ptr mut out: [u16], length: u32) -> i32 = "hound_assoc_target"
+    fn activate(@ptr id: [u16], @ptr path: [u16]) -> i32 = "hound_activate_document"
+}
+
+priv fn drive_roots(mask: u32) -> Vec<str> {
+    let paths: Vec<str> = []
+    for i in 0..26u32 {
+        if (mask & (1u32 << i)) != 0 { paths.push("${std.text.from_scalar('A' + i)}:\\") }
+    }
+    paths
+}
+
+priv fn desktop_drives() -> Vec<str> needs { WindowsDesktop } {
+    drive_roots(WindowsDesktop.drives())
+}
+
+priv fn copy_to_clipboard(path: str) -> str needs { std.sys.Stdio, WindowsDesktop } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let text = std.sys.utf8_to_utf16_nul(path)
+        let result = WindowsDesktop.copy_path(text)
+        if result == 0 { "Path copied to clipboard" }
+        else { "Clipboard unavailable (Windows error $result); retry or use --pick-to" }
+    } else {
+        let encoded = std.enc.base64_str(std.bytes.of_str(path), .Standard)
+        std.sys.Stdio.write_out("\x1b]52;c;$encoded\x07")?
+        "Clipboard request sent to the terminal"
+    }
+}
+
+priv fn close_console() -> bool needs { WindowsDesktop } {
+    WindowsDesktop.close_console() != 0
+}
