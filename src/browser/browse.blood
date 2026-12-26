@@ -143,7 +143,7 @@ pub fn Browser.parent(mut b: Browser) needs { std.sys.Fs } {
     b.change(parent, previous, true)
 }
 
-pub fn Browser.reveal(mut b: Browser, path: str) -> bool needs { std.sys.Fs } {
+pub fn Browser.focus_file(mut b: Browser, path: str) -> bool needs { std.sys.Fs } {
     let flavor = std.path.host_flavor()
     let .Ok(parent) = try std.path.parent_in(flavor, path) else { return false }
     let name = std.path.file_name_in(flavor, path) ?? ""

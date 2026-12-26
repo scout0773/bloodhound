@@ -67,6 +67,47 @@ test "palette search invokes browser actions on the current selection" {
     }
 }
 
+test "shifted semicolon opens the palette and shifted letters open history and bookmark save" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        let semicolon = terminal.Event.Key { code: ';', key: ';', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }
+        assert browse_event(mut screen, semicolon, b"") is .Redraw
+        assert screen.panel is .Some(panel) && panel.mode is .Commands
+        assert press(mut screen, terminal.KEY_ESCAPE) is .Redraw
+        let history = terminal.Event.Key { code: 'h', key: 'h', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }
+        assert browse_event(mut screen, history, b"") is .Redraw
+        assert screen.panel is .Some(panel) && panel.mode is .History
+        assert press(mut screen, terminal.KEY_ESCAPE) is .Redraw
+        let bookmark = terminal.Event.Key { code: 'b', key: 'b', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }
+        assert browse_event(mut screen, bookmark, b"") is .Redraw
+        assert screen.prompt is .Some(prompt) && prompt.kind is .BookmarkName
+    }
+}
+
+test "mark feedback is visible in directory and search lists" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        let app = tui.TestApp.new<PickerUpdate>(80, 12)
+        assert press(mut screen, ' ') is .Redraw
+        app.draw { mut v => draw_browser(mut screen, mut v) }
+        assert app.contains("> [x] DIR build")
+        assert app.contains("1 marked")
+        assert app.contains("Marked build")
+        assert press(mut screen, ' ') is .Redraw
+        app.draw { mut v => draw_browser(mut screen, mut v) }
+        assert app.contains("> [ ] DIR build")
+        assert app.contains("0 marked")
+        assert app.contains("Unmarked build")
+        screen.picker = Picker { active: true, results: ["/workspace/README.md"] }
+        assert press(mut screen, ' ') is .Redraw
+        app.draw { mut v => draw_browser(mut screen, mut v) }
+        assert app.contains("> [x] README.md")
+        assert app.contains("1 marked")
+    }
+}
+
 test "workspace persistence shares named favorites and enforces retention" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.test.TempDir.with_prefix("hound-workspace-test")?

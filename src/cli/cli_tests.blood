@@ -164,17 +164,17 @@ test "help and version are successful informational commands" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         assert run_cli(["--help"]) == 0
         assert run_cli(["search", "--help"]) == 0
-        assert run_cli(["browse", "--help"]) == 0
         assert run_cli(["--version"]) == 0
         let output = terminal_paths()?
-        assert output.contains("Usage: hound <COMMAND>")
+        assert output.contains("Usage: hound [OPTIONS] [ROOT]")
+        assert !output.contains("\n  browse\n")
         assert output.contains("--exclude-dir")
         assert output.contains("--pick-to")
-        assert output.contains("Bloodhound 0.3.0")
+        assert output.contains("Bloodhound 0.3.1")
     }
 }
 
-test "bare hound uses the same arguments as browse in the current folder" {
+test "bare hound opens the browser in the current folder" {
     provide { std.sys.Stdio.Capture } {
         let .Some(.Browse(args)) = parse_command([])? else { assert false; return }
         assert args.root == "."

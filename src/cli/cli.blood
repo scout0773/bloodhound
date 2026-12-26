@@ -4,6 +4,7 @@ namespace bloodhound
 /// Search and browse local files and directories.
 pub enum Command {
     Search(SearchArgs),
+    @cli.Command(root: true)
     Browse(BrowseArgs),
     Bookmark(BookmarkArgs),
     History(HistoryArgs),
@@ -139,8 +140,7 @@ priv fn run_search(args: SearchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio }
 
 pub fn parse_command(args: Vec<str>) -> Option<Command> needs { std.sys.Stdio } fails { CliExit } {
     try {
-        let words: Vec<str> = if args.is_empty() { ["browse"] } else { args.clone() }
-        .Some(cli.parse_versioned<Command>("hound", "Bloodhound 0.3.0", words)?)
+        .Some(cli.parse_versioned<Command>("hound", "Bloodhound 0.3.1", args)?)
     } catch {
         cli.Usage { kind, message, code, .. } => {
             if kind is .Error {

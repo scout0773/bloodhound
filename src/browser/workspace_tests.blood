@@ -77,9 +77,9 @@ test "preview and keyboard guide return to the original browser selection" {
     }
 }
 
-test "browse command accepts an explicit startup query and keeps the supplied root" {
+test "hound accepts browser options directly and keeps the supplied root" {
     provide { std.sys.Stdio.Capture } {
-        let command = parse_command(["browse", "--find", "main file", "C:\\Work Tree"])?
+        let command = parse_command(["--find", "main file", "C:\\Work Tree"])?
         let .Some(.Browse(args)) = command else { assert false; return }
         assert (args.find ?? "") == "main file"
         assert args.root == "C:\\Work Tree"

@@ -2,7 +2,7 @@
 
 **Find the file, see what it is, and get back to work.** Bloodhound is a local-first terminal file explorer and search tool written in [Blood](https://blood-lang.org/) for Windows, macOS, and Linux.
 
-Use `browse` to work across folders, jump to bookmarks, inspect files, search a tree, and organize files in batches. Press `:` for the command palette. Use `search`, `inspect`, `duplicates`, or the file-operation commands directly from scripts. Scans run locally on demand without a persistent index. Content search, previews, and hashing read file bytes when requested.
+Run `hound` to work across folders, jump to bookmarks, inspect files, search a tree, and organize files in batches. Press `:` or `Ctrl+P` for the command palette. Use `search`, `inspect`, `duplicates`, or the file-operation commands directly from scripts. Scans run locally on demand without a persistent index. Content search, previews, and hashing read file bytes when requested.
 
 ## Get Bloodhound
 
@@ -23,17 +23,19 @@ Run the installer, then open a **new terminal**:
 
 ```powershell
 hound                              # Browse the current folder
-hound browse 'C:\Work'             # Browse a specific folder
-hound browse --find README .       # Jump straight to recursive find
+hound 'C:\Work'                    # Browse a specific folder
+hound --find README .              # Jump straight to recursive find
 hound search --content 'release notes' .
 hound --help
 ```
+
+Check which executable runs with `Get-Command hound` and `hound --version`. If a new flag is reported as unexpected, run the latest installer over the existing installation, or invoke the freshly extracted portable `hound.exe` by its full path.
 
 The installer needs no administrator rights. By default it adds `hound` to your user `PATH` and creates **Bloodhound** shortcuts in the Start Menu and on the desktop. You can turn off the desktop shortcut in Setup. Clicking either shortcut opens Bloodhound in your Windows console host, starting in Documents. Remove it through **Settings → Apps → Installed apps**. If you prefer no installation, extract the portable ZIP and double-click `hound.exe` or run it from an existing terminal. The packaged executable does not require the Blood developer toolchain.
 
 ### macOS and Linux setup
 
-Extract the downloaded archive in a folder of your choice. From a terminal in that folder, run `./hound` to browse it or `./hound browse ~/Documents` to open Documents. To make the `hound` shorthand available in the current shell:
+Extract the downloaded archive in a folder of your choice. From a terminal in that folder, run `./hound` to browse it or `./hound ~/Documents` to open Documents. To make the `hound` shorthand available in the current shell:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -71,9 +73,9 @@ blood build -o build/hound
 ## Browse interactively
 
 ```powershell
-hound browse 'C:\Work'
-hound browse --find README .
-hound browse --tab src --tab packaging --palette .
+hound 'C:\Work'
+hound --find README .
+hound --tab src --tab packaging --palette .
 ```
 
 The browser starts in the current directory if you omit the path. Folders appear first, and filtering searches the current directory's names as you type. The starting directory is not a sandbox; you can navigate to its parent.
@@ -93,19 +95,19 @@ The browser starts in the current directory if you omit the path. Folders appear
 | `[` / `]` | Back / forward in the current tab |
 | `b` / `Shift+B` / `1`–`9` | List bookmarks / save a bookmark / jump to an assigned bookmark |
 | `Shift+H` | Search recent directories, viewed files, and opened files |
-| `Space` | Mark or unmark items for a batch operation |
+| `Space` | Mark or unmark items for a batch operation; look for `[x]` and the count in the footer |
 | `p` | Pick the selected file or directory |
 | `.` / `r` | Toggle hidden entries / refresh the listing |
 | `?` | Show the keyboard guide |
 | `q` / `Ctrl+C` | Exit without picking a path |
 
-Picking prints the absolute path after the browser restores the terminal. For shell workflows, `--pick-to FILE` writes the selection to a new UTF-8 file instead; it refuses to overwrite an existing file. Quitting without a selection creates no file. `browse` needs interactive stdin and stdout; keep it out of pipelines and use `search` for piped results.
+Picking prints the absolute path after the browser restores the terminal. For shell workflows, `--pick-to FILE` writes the selection to a new UTF-8 file instead; it refuses to overwrite an existing file. Quitting without a selection creates no file. The browser needs interactive stdin and stdout; keep it out of pipelines and use `search` for piped results.
 
-**File actions:** press `Enter` on a file for **Open with…** (`o`), **Reveal in folder** (`g`), **Pick path** (`p`), or **Inspect / preview** (`v`). Press `:` from the action menu or search results to run another action on that file. Open with starts with apps Windows recommends for the extension. Type an app or executable name to fuzzy-search those apps, Windows App Paths registrations, and `.exe` files in local, absolute `PATH` directories. For example, `Z` or `Zd` can find `Zed.exe` even for a file type Zed hasn't registered. `[program]` results may not support the file type. The selected executable's absolute path appears below the list when available. Use arrows to select, `Enter` to open, or `Esc` to go back. Bloodhound leaves default associations alone. Native executable and shell-link files cannot be opened as documents.
+**File actions:** press `Enter` on a file for **Open with…** (`o`), **Pick path** (`p`), or **Inspect / preview** (`v`). Press `:` from the action menu or search results to run another action on that file. Open with starts with apps Windows recommends for the extension. Type an app or executable name to fuzzy-search those apps, Windows App Paths registrations, and `.exe` files in local, absolute `PATH` directories. For example, `Z` or `Zd` can find `Zed.exe` even for a file type Zed hasn't registered. `[program]` results may not support the file type. The selected executable's absolute path appears below the list when available. Use arrows to select, `Enter` to open, or `Esc` to go back. Bloodhound leaves default associations alone. Native executable and shell-link files cannot be opened as documents.
 
 On macOS, Open with offers the default macOS app through `/usr/bin/open`. On Linux, it offers the default desktop app when `xdg-open` is installed. On both, typing searches executable programs in absolute `PATH` directories. The default desktop option requires a graphical session; browsing, previewing, and search also work in an ordinary terminal without one.
 
-**Recursive find:** `f` searches below the current folder. Plain queries match filename substrings, ignoring ASCII case, and rank exact names before stems, prefixes, and other matches. Enter operators like `ext:txt size:>=1KiB content:"release notes"` to combine filters. Use `Shift+F` for a literal content phrase. The background finder retains up to 200 matches. Use `/` to edit, `g` to reveal a file, and `Esc` to return to browsing and cancel the scan. `.git` directories are pruned for recursive browser scans. **Find duplicate files by hash** in the palette groups candidates by size, then reads matching-size files to compute BLAKE3 digests. Results show the group and size; the scan does not remove anything.
+**Recursive find:** `f` searches below the current folder. Plain queries match filename substrings, ignoring ASCII case, and rank exact names before stems, prefixes, and other matches. Enter operators like `ext:txt size:>=1KiB content:"release notes"` to combine filters. Use `Shift+F` for a literal content phrase. The background finder retains up to 200 matches. Use `/` to edit, `Enter` for file actions, and `Esc` to return to browsing and cancel the scan. `.git` directories are pruned for recursive browser scans. **Find duplicate files by hash** in the palette groups candidates by size, then reads matching-size files to compute BLAKE3 digests. Results show the group and size; the scan does not remove anything.
 
 **Inspector:** `v` opens the inspector and `i` switches between preview and metadata. File metadata includes type, extension, size, UTC modification time, link count where available, and POSIX mode. A directory shows its direct entry count. Text preview displays up to 32 KiB or 240 lines and escapes terminal control characters; binary or non-UTF-8 files get a hex preview of the first 256 bytes. Use `hound inspect --hash PATH` to compute a regular file's BLAKE3 digest.
 
@@ -122,7 +124,7 @@ For example, to pick a directory and change to it in the current PowerShell sess
 ```powershell
 $selection = Join-Path ([IO.Path]::GetTempPath()) "bloodhound-$([guid]::NewGuid()).txt"
 try {
-    hound browse --pick-to $selection .
+    hound --pick-to $selection .
     if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $selection)) {
         $picked = Get-Content -LiteralPath $selection -Raw -Encoding UTF8
         $directory = $picked.TrimEnd("`n")
@@ -155,6 +157,8 @@ Use `--advanced` to combine operators with AND. Put double quotes around a value
 | `content:` | `content:"release notes"` | Find a literal byte phrase in a file, folding ASCII case by default |
 
 Size and date accept `=`, `<`, `<=`, `>`, and `>=`. Omitting the comparison means equality. `hound search --content QUERY [ROOT]` searches the same literal phrase without operator parsing. Content search reads the entire regular file in chunks and skips files containing a NUL byte. It does not extract text from PDF, Office, archive, or UTF-16 files.
+
+For faster scans, start from the smallest useful root. With content search, `-e txt` skips opening other file types, `--exclude-dir node_modules` skips whole subtrees, and `--limit N` stops after enough matches. Filename searches only read directory listings; full-text scans also depend on how much data the drive has to read.
 
 ```powershell
 # Names containing "report" under a specified root

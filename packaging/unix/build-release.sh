@@ -24,7 +24,7 @@ fi
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' 0
 printf 'release smoke test\n' > "$fixture/sample.txt"
-./build/hound browse --help > "$fixture/help"
+./build/hound --help > "$fixture/help"
 grep -q -- '--palette' "$fixture/help"
 ./build/hound search --exact --files sample.txt "$fixture" > "$fixture/result"
 grep -q '/sample.txt$' "$fixture/result"

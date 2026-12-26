@@ -143,7 +143,7 @@ test "path handoff writes one line and refuses to overwrite an existing file" {
     }
 }
 
-test "recursive picker discards stale results and reveals a nested file" {
+test "recursive picker discards stale results and opens actions for a nested file" {
     provide { std.sys.MemFs } {
         browser_fixture()?
         let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
@@ -160,10 +160,12 @@ test "recursive picker discards stale results and reveals a nested file" {
         assert screen.picker.results.is_empty()
         let update = PickerUpdate.Done { id: request.id, paths: ["/workspace/src/Main.blood"], stats: SearchStats { matches: 1 } }
         assert Picker.update(mut screen.picker, move update) is .Redraw
-        assert press(mut screen, 'g') is .Redraw
-        assert !screen.picker.active
-        assert screen.browser.directory.path.ends_with("src")
-        assert listed_name(screen.browser, screen.browser.selected) == "Main.blood"
+        assert press(mut screen, 'g') is .None
+        assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+        let .Some(menu) = screen.menu else { assert false; return }
+        assert menu.path.ends_with("Main.blood")
+        assert screen.picker.active
+        assert screen.browser.directory.path == "/workspace"
     }
 }
 

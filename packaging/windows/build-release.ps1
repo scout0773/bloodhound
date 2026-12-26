@@ -30,7 +30,7 @@ try {
         throw "Tag $env:GITHUB_REF_NAME does not match v$version."
     }
 
-    if ((& .\build\hound.exe browse --help | Out-String) -notmatch '--palette') {
+    if ((& .\build\hound.exe --help | Out-String) -notmatch '--palette') {
         throw 'The packaged executable is missing the browser command palette option.'
     }
 

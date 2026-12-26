@@ -96,33 +96,53 @@ priv fn parse_advanced(text: str) -> Vec<Predicate> fails { InvalidArgument } {
 
 priv const READ_CHUNK: u64 = 64 * 1024
 
+priv fn prepare_content(q: Query) -> Vec<Vec<u8>> {
+    let needles: Vec<Vec<u8>> = []
+    for filter in q.predicates {
+        if filter is .Content(text) {
+            if q.case_sensitive { needles.push(std.bytes.of_str(text)) }
+            else { needles.push(std.bytes.of_str(std.text.ascii_lower_str(text))) }
+        }
+    }
+    needles
+}
+
+priv fn fold_content(mut bytes: [u8]) {
+    let chunks = bytes.len() - bytes.len() % 16
+    let at: u64 = 0
+    while at < chunks {
+        let lower = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load(bytes, at))
+        std.simd.u8x16.store(lower, mut bytes, at)
+        at += 16
+    }
+    for i in chunks..bytes.len() { bytes[i] = std.text.ascii_lower(bytes[i]) }
+}
+
 // Retain an overlap so even a match spanning two reads is found. Scan the whole
 // file to rule out NUL-containing data regardless of where the match occurred.
-priv fn contains_content(path: str, text: str, exact_case: bool) -> bool
+priv fn contains_content(path: str, needle: [u8], exact_case: bool, mut data: std.bytes.Bytes, mut overlap: std.bytes.Bytes) -> bool
     needs { std.sys.Fs, SearchSink } fails { std.sys.IoError } {
-    if text.is_empty() { return false }
+    if needle.is_empty() { return false }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     let stat = std.sys.Fs.stat_fd(fd)?
-    if !(stat.kind is .File) { return false }
-    let needle = std.bytes.of_str(if exact_case { text.clone() } else { std.text.ascii_lower_str(text) })
-    let data = std.bytes.Bytes.with_capacity(READ_CHUNK + needle.len())
-    let overlap = std.bytes.Bytes.with_capacity(needle.len())
+    if !(stat.kind is .File) || stat.len < needle.len() { return false }
+    overlap.clear()
     let offset: u64 = 0
     let matched = false
     while offset < stat.len {
         if SearchSink.cancelled() { return false }
         data.clear()
-        data.push_bytes(overlap.view_of())
+        if !matched { data.push_bytes(overlap.view_of()) }
+        let prefix = data.len()
         let count = std.sys.Fs.read_at(fd, offset, std.num.min(READ_CHUNK, stat.len - offset), mut data)?
         if count == 0 { break }
         offset += count
         let length = data.len()
-        if std.bytes.find_byte(data.view_of(), 0, length, 0) < length { return false }
+        if std.bytes.find_byte(data.view_of(), prefix, length, 0) < length { return false }
         if !matched {
             if !exact_case {
-                let view = data.slice_mut(0, length)
-                for i in 0..length { view[i] = std.text.ascii_lower(view[i]) }
+                fold_content(mut data.slice_mut(prefix, length))
             }
             matched = std.bytes.find(data.view_of(), 0, length, needle) < length
             overlap.clear()

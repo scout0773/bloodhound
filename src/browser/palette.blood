@@ -2,7 +2,7 @@ namespace bloodhound
 
 @derive(Copy, Eq)
 priv enum PaletteAction {
-    Filter, Find, Content, Duplicates, Inspect, OpenWith, Pick, Reveal, Parent, Refresh, Hidden, Help, Quit,
+    Filter, Find, Content, Duplicates, Inspect, OpenWith, Pick, Parent, Refresh, Hidden, Help, Quit,
     NewTab, NextTab, PreviousTab, CloseTab, Back, Forward,
     Bookmarks, Favorites, SaveBookmark, RemoveBookmark, History, ClearHistory, Retention,
     Mark, ClearMarks, Copy, Move, Rename, Duplicate, Delete, Trash, OperationReport, Git,
@@ -10,13 +10,12 @@ priv enum PaletteAction {
 
 priv struct PaletteItem { label: str, action: PaletteAction }
 
-priv const PALETTE_ITEMS: [PaletteItem; 36] = [
+priv const PALETTE_ITEMS: [PaletteItem; 35] = [
     .{ label: "Find files recursively", action: .Find },
     .{ label: "Search file contents", action: .Content },
     .{ label: "Find duplicate files by hash", action: .Duplicates },
     .{ label: "Inspect selection", action: .Inspect },
     .{ label: "Open with application", action: .OpenWith },
-    .{ label: "Reveal selection in its folder", action: .Reveal },
     .{ label: "Pick selected path", action: .Pick },
     .{ label: "Filter current directory", action: .Filter },
     .{ label: "New tab", action: .NewTab },
@@ -169,7 +168,7 @@ priv fn record_visit(mut screen: BrowseScreen, path: str, kind: VisitKind) needs
 }
 
 priv fn show_locations(mut screen: BrowseScreen, mode: PanelMode) needs { std.sys.Fs } {
-    let notice = reload_workspace(mut screen)
+    let notice = if mode is .Trash { "" } else { reload_workspace(mut screen) }
     let rows: Vec<PanelRow> = []
     if mode is .History {
         for item in screen.workspace.history {
@@ -191,6 +190,14 @@ priv fn show_locations(mut screen: BrowseScreen, mode: PanelMode) needs { std.sy
             rows.push(PanelRow { label: "$star$key${item.name}  ·  ${item.path}", value: item.path.clone() })
         }
     }
+    if rows.is_empty() && notice.is_empty() {
+        notice = match mode {
+            .Bookmarks => "No bookmarks yet. Press Shift+B in the browser to save one.",
+            .Favorites => "No favorites yet. Mark a bookmark as a favorite when saving it.",
+            .History => if screen.workspace.retention == 0 { "History recording is disabled" } else { "No recent locations" },
+            _ => "Nothing to restore here",
+        }
+    }
     screen.panel = .Some(Panel { mode, rows, notice })
 }
 
@@ -201,7 +208,7 @@ priv fn visit_location(mut screen: BrowseScreen, path: str) needs { std.sys.Fs }
     screen.preview = .None
     if meta.kind is .Dir { Browser.change(mut screen.browser, path, "", true) }
     else if meta.kind is .File {
-        if !Browser.reveal(mut screen.browser, path) { return }
+        if !Browser.focus_file(mut screen.browser, path) { return }
         record_file_visit(mut screen, path)
         screen.menu = .Some(FileMenu { path: path.clone() })
     }
@@ -232,8 +239,13 @@ priv fn selection_path(screen: BrowseScreen) -> str {
 
 priv fn toggle_mark(mut screen: BrowseScreen) {
     let path = selection_path(screen)
-    if path.is_empty() { return }
-    if !screen.browser.marks.remove(path) { let _ = screen.browser.marks.insert(move path) }
+    if path.is_empty() { screen.mark_notice = "Select an entry to mark"; return }
+    let name = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+    if screen.browser.marks.remove(path) { screen.mark_notice = "Unmarked $name" }
+    else {
+        let _ = screen.browser.marks.insert(move path)
+        screen.mark_notice = "Marked $name"
+    }
 }
 
 priv fn inspect_selection(mut screen: BrowseScreen, path: str) needs { std.sys.Fs } {
@@ -264,6 +276,7 @@ priv fn reset_overlays(mut screen: BrowseScreen) {
 priv fn run_palette_action(mut screen: BrowseScreen, action: PaletteAction) -> tui.Action needs { std.sys.Fs } {
     let path = selection_path(screen)
     if !(action is .NextTab | .PreviousTab | .CloseTab | .Mark | .ClearMarks) { reset_overlays(mut screen) }
+    if !(action is .Mark | .ClearMarks) { screen.editing = false }
     match action {
         .Quit => {
             if !screen.operation_running { return .Quit }
@@ -275,7 +288,6 @@ priv fn run_palette_action(mut screen: BrowseScreen, action: PaletteAction) -> t
         .Content => start_finder(mut screen, .Content),
         .Duplicates => start_finder(mut screen, .Duplicates),
         .Inspect => { inspect_selection(mut screen, path); record_file_visit(mut screen, path) },
-        .Reveal => { if !path.is_empty() { let _ = Browser.reveal(mut screen.browser, path) } },
         .Pick => { if !path.is_empty() && (try std.sys.Fs.lstat(path)).is_ok() { return choose_path(mut screen, path) } },
         .OpenWith => {
             if !path.is_empty() {

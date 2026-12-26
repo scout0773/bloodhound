@@ -45,6 +45,10 @@ pub fn search(root: str, query: Query, options: SearchOptions) -> SearchStats
     }
     if options.max_depth == 0 { return stats }
     let flavor = std.path.host_flavor()
+    let content = prepare_content(query)
+    let buffer = std.bytes.Bytes.new()
+    let overlap = std.bytes.Bytes.new()
+    let by_predicates = !query.predicates.is_empty() && query.text.is_empty()
     let pending: Vec<Directory> = [Directory { path: resolved, depth: 0 }]
     loop {
         if SearchSink.cancelled() { return stats }
@@ -78,14 +82,13 @@ pub fn search(root: str, query: Query, options: SearchOptions) -> SearchStats
 
             let accepted = query.accepts(entry, flavor)
             let descend = is_dir && depth < options.max_depth
-            let by_predicates = !query.predicates.is_empty() && query.text.is_empty()
             let name_matches = accepted && (by_predicates || (!query.full_path && query.matches(entry.name)))
             if !descend && !name_matches && !(accepted && query.full_path) { continue }
 
             let path = std.path.join_in(flavor, directory.path, entry.name)
-            if descend { pending.push(Directory { path: path.clone(), depth }) }
             let matching = try {
-                (name_matches || (accepted && query.full_path && query.matches(path))) && matches_entry(query, entry, path)?
+                (name_matches || (accepted && query.full_path && query.matches(path))) &&
+                    (query.predicates.is_empty() || matches_entry(query, entry, path, content, mut buffer, mut overlap)?)
             } catch {
                 std.sys.IoError { kind, .. } => {
                     SearchSink.report(path, std.sys.IoKind.message(kind))
@@ -101,16 +104,18 @@ pub fn search(root: str, query: Query, options: SearchOptions) -> SearchStats
                     return stats
                 }
             }
+            if descend { pending.push(Directory { path, depth }) }
         }
     }
     stats
 }
 
-priv fn matches_entry(query: Query, entry: std.sys.DirEntry, path: str) -> bool
+priv fn matches_entry(query: Query, entry: std.sys.DirEntry, path: str, content: Vec<Vec<u8>>,
+    mut buffer: std.bytes.Bytes, mut overlap: std.bytes.Bytes) -> bool
     needs { std.sys.Fs, SearchSink } fails { std.sys.IoError } {
     if !matches_metadata(query, entry, path)? { return false }
-    for filter in query.predicates {
-        if filter is .Content(text) && !contains_content(path, text, query.case_sensitive)? { return false }
+    for needle in content {
+        if !contains_content(path, needle, query.case_sensitive, mut buffer, mut overlap)? { return false }
     }
     true
 }

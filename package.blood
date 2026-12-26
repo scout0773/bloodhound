@@ -1,6 +1,6 @@
 Package {
     name: "bloodhound"
-    version: "0.3.0"
+    version: "0.3.1"
     entry: "bloodhound.main"
     toolchain: "0.0.23"
     caps: [.Env, .Fs, .Stdio, .Tty, .Scheduler, .Process]
