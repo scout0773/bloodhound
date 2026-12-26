@@ -1,0 +1,109 @@
+namespace bloodhound
+
+@derive(std.Json)
+priv struct Bookmark { name: str, path: str, favorite: bool = false, key: u64 = 0 }
+
+@derive(Copy, Eq, std.Json)
+priv enum VisitKind { Directory, File, Opened }
+
+@derive(std.Json)
+priv struct Visit { path: str, kind: VisitKind }
+
+@derive(std.Json)
+priv struct Workspace {
+    bookmarks: Vec<Bookmark> = [],
+    history: Vec<Visit> = [],
+    retention: u64 = 200,
+}
+
+priv fn workspace_path() -> str needs { std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    let override = std.sys.Env.var("BLOODHOUND_STATE_DIR") ?? ""
+    if std.path.is_abs_in(flavor, override) { return host_join(override, "workspace.json") }
+    let base = if flavor is .Windows { std.sys.Env.var("LOCALAPPDATA") ?? "" } else {
+        let xdg = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+        let home = std.sys.Env.var("HOME") ?? ""
+        if std.path.is_abs_in(flavor, xdg) { xdg } else if !home.is_empty() { std.path.join(home, ".local/state") } else { "" }
+    }
+    if !std.path.is_abs_in(flavor, base) { return "" }
+    host_join(host_join(base, "bloodhound"), "workspace.json")
+}
+
+priv fn load_workspace(path: str) -> Workspace needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return Workspace {} }
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, 16 * 1024 * 1024)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return Workspace {} }
+            fail std.sys.io(kind, path)
+        },
+    }
+    let .Ok(text) = try bytes.to_str() else { fail std.sys.io(.Invalid, path) }
+    let .Ok(state) = try std.json.decode<Workspace>(text) else { fail std.sys.io(.Invalid, path) }
+    state
+}
+
+priv fn update_workspace(path: str, change: |mut Workspace| -> () fails E) -> Workspace
+    needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    if path.is_empty() { fail std.sys.io(.Invalid, "BLOODHOUND_STATE_DIR") }
+    let parent = host_parent(path)
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.with_lock("$path.lock", .Exclusive) {
+        let state = load_workspace(path)?
+        change(mut state)?
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        try { file.write_all(std.bytes.of_str(std.json.encode(state)))? } catch {
+            e => {
+                file.abort()
+                fail e
+            },
+        }
+        file.commit()?
+        state
+    }?
+}
+
+priv fn add_bookmark(mut state: Workspace, name: str, path: str, favorite: bool, key: u64) fails { InvalidArgument } {
+    if name.trim().is_empty() || terminal.has_term_hazard(name) || key > 9 {
+        fail InvalidArgument { message: "Enter a bookmark name and a shortcut from 0 (none) to 9" }
+    }
+    for i in 0..state.bookmarks.len() {
+        let item = state.bookmarks[i]
+        if key != 0 && item.key == key && item.name != name {
+            fail InvalidArgument { message: "Shortcut $key is already assigned to ${item.name}" }
+        }
+    }
+    let item = Bookmark { name: name.clone(), path: path.clone(), favorite, key }
+    for i in 0..state.bookmarks.len() {
+        if state.bookmarks[i].name == name { state.bookmarks[i] = move item; return }
+    }
+    state.bookmarks.push(move item)
+}
+
+priv fn remove_bookmark(mut state: Workspace, name: str) fails { InvalidArgument } {
+    let kept: Vec<Bookmark> = []
+    for item in state.bookmarks {
+        if item.name != name { kept.push(item.clone()) }
+    }
+    if kept.len() == state.bookmarks.len() { fail InvalidArgument { message: "Bookmark '$name' was not found" } }
+    state.bookmarks = move kept
+}
+
+priv fn remember(mut state: Workspace, path: str, kind: VisitKind) {
+    if state.retention == 0 { return }
+    let recent: Vec<Visit> = [Visit { path: path.clone(), kind }]
+    for old in state.history {
+        if recent.len() >= state.retention { break }
+        if old.path != path || old.kind != kind { recent.push(old.clone()) }
+    }
+    state.history = move recent
+}
+
+priv fn set_retention(mut state: Workspace, count: u64) fails { InvalidArgument } {
+    if count > 1000 { fail InvalidArgument { message: "History retention must be between 0 and 1000 entries" } }
+    state.retention = count
+    if state.history.len() > count { state.history = state.history.slice(0, count) }
+}
+
+priv fn visit_label(kind: VisitKind) -> str {
+    match kind { .Directory => "Directory", .File => "Viewed", .Opened => "Opened" }
+}

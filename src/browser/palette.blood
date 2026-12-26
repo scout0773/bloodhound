@@ -1,0 +1,344 @@
+namespace bloodhound
+
+@derive(Copy, Eq)
+priv enum PaletteAction {
+    Filter, Find, Content, Duplicates, Inspect, OpenWith, Pick, Reveal, Parent, Refresh, Hidden, Help, Quit,
+    NewTab, NextTab, PreviousTab, CloseTab, Back, Forward,
+    Bookmarks, Favorites, SaveBookmark, RemoveBookmark, History, ClearHistory, Retention,
+    Mark, ClearMarks, Copy, Move, Rename, Duplicate, Delete, Trash, OperationReport, Git,
+}
+
+priv struct PaletteItem { label: str, action: PaletteAction }
+
+priv const PALETTE_ITEMS: [PaletteItem; 36] = [
+    .{ label: "Find files recursively", action: .Find },
+    .{ label: "Search file contents", action: .Content },
+    .{ label: "Find duplicate files by hash", action: .Duplicates },
+    .{ label: "Inspect selection", action: .Inspect },
+    .{ label: "Open with application", action: .OpenWith },
+    .{ label: "Reveal selection in its folder", action: .Reveal },
+    .{ label: "Pick selected path", action: .Pick },
+    .{ label: "Filter current directory", action: .Filter },
+    .{ label: "New tab", action: .NewTab },
+    .{ label: "Next tab", action: .NextTab },
+    .{ label: "Previous tab", action: .PreviousTab },
+    .{ label: "Close tab", action: .CloseTab },
+    .{ label: "Navigate back", action: .Back },
+    .{ label: "Navigate forward", action: .Forward },
+    .{ label: "Go to parent directory", action: .Parent },
+    .{ label: "Show bookmarks", action: .Bookmarks },
+    .{ label: "Show favorite bookmarks", action: .Favorites },
+    .{ label: "Save named bookmark", action: .SaveBookmark },
+    .{ label: "Remove bookmark", action: .RemoveBookmark },
+    .{ label: "Search recent files and history", action: .History },
+    .{ label: "Clear persistent history", action: .ClearHistory },
+    .{ label: "Set history retention", action: .Retention },
+    .{ label: "Mark or unmark selection for batch operations", action: .Mark },
+    .{ label: "Clear marked paths", action: .ClearMarks },
+    .{ label: "Copy files or directories", action: .Copy },
+    .{ label: "Move files or directories", action: .Move },
+    .{ label: "Rename file or directory", action: .Rename },
+    .{ label: "Duplicate files or directories", action: .Duplicate },
+    .{ label: "Delete to recoverable storage", action: .Delete },
+    .{ label: "Restore deleted items in this directory", action: .Trash },
+    .{ label: "Show last file operation results", action: .OperationReport },
+    .{ label: "Toggle Git status badges", action: .Git },
+    .{ label: "Toggle hidden entries", action: .Hidden },
+    .{ label: "Refresh directory and Git status", action: .Refresh },
+    .{ label: "Show keyboard help", action: .Help },
+    .{ label: "Quit Bloodhound", action: .Quit },
+]
+
+@derive(Copy)
+priv enum PanelMode { Commands, Bookmarks, Favorites, History, Trash, Report }
+priv struct PanelRow { label: str, value: str = "", action: PaletteAction = .Quit }
+priv struct Panel { mode: PanelMode, rows: Vec<PanelRow>, text: str = "", selected: u64 = 0, notice: str = "" }
+
+@derive(Copy)
+priv enum PromptKind {
+    NewTab, BookmarkName, Favorite, Shortcut, RemoveBookmark, ClearHistory, Retention,
+    Destination, ConfirmTransfer,
+}
+
+priv struct Prompt {
+    kind: PromptKind,
+    title: str,
+    text: str = "",
+    notice: str = "",
+    path: str = "",
+    name: str = "",
+    favorite: bool = false,
+    op: FileOperation = .Copy,
+    paths: Vec<str> = [],
+    plan: Vec<Transfer> = [],
+    details: Vec<str> = [],
+    first: u64 = 0,
+}
+
+priv fn panel_title(mode: PanelMode) -> str {
+    match mode {
+        .Commands => "Command palette", .Bookmarks => "Bookmarks", .Favorites => "Favorite bookmarks",
+        .History => "Recent files and navigation", .Trash => "Recently deleted here", .Report => "File operation results",
+    }
+}
+
+priv fn panel_matches(panel: Panel) -> Vec<u64> {
+    let matches: Vec<u64> = []
+    let terms = panel.text.trim().split(" ")
+    for i in 0..panel.rows.len() {
+        let row = panel.rows[i]
+        if (terms.all { term => matches_text(row.label, term) || matches_text(row.value, term) }) { matches.push(i) }
+    }
+    matches
+}
+
+priv fn draw_panel(panel: Panel, rows: u64, mut v: tui.View<PickerUpdate>) {
+    let matches = panel_matches(panel)
+    let first = if panel.selected >= rows { panel.selected - rows + 1 } else { 0 }
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        draw_header(panel_title(panel.mode), mut v)
+        v.text(" Search: ${display_path(panel.text)}", .{ width: .Fill, bold: true })
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            for i in first..std.num.min(matches.len(), first + rows) {
+                let label = panel.rows[matches[i]].label
+                let mark = if i == panel.selected { ">" } else { " " }
+                v.text("$mark ${display_path(label)}", .{ width: .Fill, reverse: i == panel.selected })
+            }
+            if matches.is_empty() { v.text(" No matching entries", .{ width: .Fill, dim: true }) }
+        }
+        v.text(" ${display_path(panel.notice)}", .{ width: .Fill, bold: true })
+        let keys = if panel.mode is .Report { "Type to filter  ↑↓ Scroll  Esc back" }
+            else { "Type to filter  ↑↓ Select  Enter choose  Esc back" }
+        v.text(" $keys", .{ width: .Fill, dim: true })
+    }
+}
+
+priv fn draw_prompt(prompt: Prompt, mut v: tui.View<PickerUpdate>) {
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        draw_header(prompt.title, mut v)
+        v.text(" > ${display_path(prompt.text)}", .{ width: .Fill, bold: true })
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            let rows = if v.rows > 4 { v.rows.to_u64() - 4 } else { 1 }
+            for i in prompt.first..std.num.min(prompt.first + rows, prompt.details.len()) {
+                v.text(" ${prompt.details[i]}", .{ width: .Fill })
+            }
+        }
+        v.text(" ${display_path(prompt.notice)}", .{ width: .Fill })
+        v.text(" Enter apply  Esc cancel  ↑↓ Scroll details", .{ width: .Fill, dim: true })
+    }
+}
+
+priv fn show_commands(mut screen: BrowseScreen) {
+    let rows: Vec<PanelRow> = []
+    for entry in PALETTE_ITEMS { rows.push(PanelRow { label: entry.label.clone(), action: entry.action }) }
+    screen.panel = .Some(Panel { mode: .Commands, rows })
+}
+
+priv fn reload_workspace(mut screen: BrowseScreen) -> str needs { std.sys.Fs } {
+    try { screen.workspace = load_workspace(screen.state_path)?; "" } catch {
+        std.sys.IoError { kind, .. } => "Workspace: ${std.sys.IoKind.message(kind)}",
+    }
+}
+
+priv enum WorkspaceChange {
+    Record { path: str, kind: VisitKind }, Save(Bookmark), Remove(str), Clear, Retain(u64),
+}
+
+priv fn apply_workspace_change(mut state: Workspace, change: WorkspaceChange) fails { InvalidArgument } {
+    match change {
+        .Record { path, kind } => remember(mut state, path, kind),
+        .Save(item) => add_bookmark(mut state, item.name, item.path, item.favorite, item.key)?,
+        .Remove(name) => remove_bookmark(mut state, name)?,
+        .Clear => state.history.clear(),
+        .Retain(count) => set_retention(mut state, count)?,
+    }
+}
+
+priv fn change_workspace(mut screen: BrowseScreen, change: WorkspaceChange) -> str needs { std.sys.Fs } {
+    if screen.state_path.is_empty() { return "Workspace storage unavailable" }
+    try { screen.workspace = update_workspace(screen.state_path, { mut state => apply_workspace_change(mut state, change)? })?; "" } catch {
+        std.sys.IoError { kind, .. } => "Workspace: ${std.sys.IoKind.message(kind)}",
+        InvalidArgument { message } => message,
+    }
+}
+
+priv fn record_visit(mut screen: BrowseScreen, path: str, kind: VisitKind) needs { std.sys.Fs } {
+    if screen.state_path.is_empty() { return }
+    let error = change_workspace(mut screen, .Record { path: path.clone(), kind })
+    if !error.is_empty() { screen.browser.status = error }
+}
+
+priv fn show_locations(mut screen: BrowseScreen, mode: PanelMode) needs { std.sys.Fs } {
+    let notice = reload_workspace(mut screen)
+    let rows: Vec<PanelRow> = []
+    if mode is .History {
+        for item in screen.workspace.history {
+            rows.push(PanelRow { label: "${visit_label(item.kind)}  ·  ${item.path}", value: item.path.clone() })
+        }
+    } else if mode is .Trash {
+        for entry in screen.browser.directory.entries {
+            if !(entry.kind is .Dir) || !entry.name.starts_with(".bloodhound-trash.blood-tmp-") { continue }
+            let path = host_join(host_join(screen.browser.directory.path, entry.name), "data")
+            if (try restore_target(path)) is .Ok(target) && (try std.sys.Fs.lstat(path)).is_ok() {
+                rows.push(PanelRow { label: target, value: path })
+            }
+        }
+    } else {
+        for item in screen.workspace.bookmarks {
+            if mode is .Favorites && !item.favorite { continue }
+            let star = if item.favorite { "* " } else { "" }
+            let key = if item.key == 0 { "" } else { "[${item.key}] " }
+            rows.push(PanelRow { label: "$star$key${item.name}  ·  ${item.path}", value: item.path.clone() })
+        }
+    }
+    screen.panel = .Some(Panel { mode, rows, notice })
+}
+
+priv fn visit_location(mut screen: BrowseScreen, path: str) needs { std.sys.Fs } {
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { screen.browser.status = "Location no longer exists"; return }
+    Picker.leave(mut screen.picker)
+    screen.menu = .None
+    screen.preview = .None
+    if meta.kind is .Dir { Browser.change(mut screen.browser, path, "", true) }
+    else if meta.kind is .File {
+        if !Browser.reveal(mut screen.browser, path) { return }
+        record_file_visit(mut screen, path)
+        screen.menu = .Some(FileMenu { path: path.clone() })
+    }
+}
+
+priv fn go_shortcut(mut screen: BrowseScreen, key: u64) needs { std.sys.Fs } {
+    let error = reload_workspace(mut screen)
+    if !error.is_empty() { screen.browser.status = error; return }
+    for item in screen.workspace.bookmarks {
+        if item.key == key {
+            let path = item.path.clone()
+            visit_location(mut screen, path)
+            return
+        }
+    }
+    screen.browser.status = "No bookmark assigned to $key"
+}
+
+priv fn selection_path(screen: BrowseScreen) -> str {
+    if screen.menu is .Some(menu) { return menu.path.clone() }
+    if screen.preview is .Some(preview) { return preview.path.clone() }
+    if screen.picker.active {
+        return if screen.picker.results.is_empty() { "" } else { screen.picker.results[screen.picker.selected].clone() }
+    }
+    let name = Browser.selected_name(screen.browser)
+    if name.is_empty() { "" } else { host_join(screen.browser.directory.path, name) }
+}
+
+priv fn toggle_mark(mut screen: BrowseScreen) {
+    let path = selection_path(screen)
+    if path.is_empty() { return }
+    if !screen.browser.marks.remove(path) { let _ = screen.browser.marks.insert(move path) }
+}
+
+priv fn inspect_selection(mut screen: BrowseScreen, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { screen.browser.status = "Select an entry to inspect"; return }
+    screen.preview = .Some(try { inspect_path(path)? } catch {
+        std.sys.IoError { kind, .. } => Preview { path: path.clone(), notice: std.sys.IoKind.message(kind) },
+    })
+}
+
+priv fn start_finder(mut screen: BrowseScreen, mode: FinderMode) {
+    if screen.picker.mode != mode {
+        screen.picker = Picker { id: screen.picker.id + 1, mode }
+    }
+    screen.picker.active = true
+    screen.picker.editing = !(mode is .Duplicates)
+    screen.picker.notice = if mode is .Content { "Search for a literal phrase inside files" }
+        else { "Enter a filename or operators such as ext: and size:; Enter runs the search" }
+    if mode is .Duplicates { screen.request = Picker.focus(mut screen.picker, screen.browser.directory.path, screen.browser.hidden) }
+}
+
+priv fn reset_overlays(mut screen: BrowseScreen) {
+    screen.menu = .None
+    screen.preview = .None
+    screen.app_menu = .None
+    if screen.picker.active { Picker.leave(mut screen.picker) }
+}
+
+priv fn run_palette_action(mut screen: BrowseScreen, action: PaletteAction) -> tui.Action needs { std.sys.Fs } {
+    let path = selection_path(screen)
+    if !(action is .NextTab | .PreviousTab | .CloseTab | .Mark | .ClearMarks) { reset_overlays(mut screen) }
+    match action {
+        .Quit => {
+            if !screen.operation_running { return .Quit }
+            screen.browser.status = "Wait for the current file operation to finish"
+        },
+        .Help => screen.help = true,
+        .Filter => screen.editing = true,
+        .Find => start_finder(mut screen, .Names),
+        .Content => start_finder(mut screen, .Content),
+        .Duplicates => start_finder(mut screen, .Duplicates),
+        .Inspect => { inspect_selection(mut screen, path); record_file_visit(mut screen, path) },
+        .Reveal => { if !path.is_empty() { let _ = Browser.reveal(mut screen.browser, path) } },
+        .Pick => { if !path.is_empty() && (try std.sys.Fs.lstat(path)).is_ok() { return choose_path(mut screen, path) } },
+        .OpenWith => {
+            if !path.is_empty() {
+                screen.menu = .Some(FileMenu { path: path.clone() })
+                screen.app_action = .Some(.List(path.clone()))
+            }
+        },
+        .Parent => Browser.parent(mut screen.browser),
+        .Refresh => { Browser.refresh(mut screen.browser); screen.git_path = "" },
+        .Hidden => Browser.toggle_hidden(mut screen.browser),
+        .NewTab => screen.prompt = .Some(Prompt { kind: .NewTab, title: "New tab (blank uses current directory)" }),
+        .NextTab => cycle_tab(mut screen, false),
+        .PreviousTab => cycle_tab(mut screen, true),
+        .CloseTab => close_tab(mut screen),
+        .Back => Browser.travel(mut screen.browser, true),
+        .Forward => Browser.travel(mut screen.browser, false),
+        .Bookmarks => show_locations(mut screen, .Bookmarks),
+        .Favorites => show_locations(mut screen, .Favorites),
+        .History => show_locations(mut screen, .History),
+        .Trash => show_locations(mut screen, .Trash),
+        .OperationReport => {
+            if screen.report is .Some(report) { screen.panel = .Some(report.clone()) }
+            else { screen.browser.status = "No completed file operation" }
+        },
+        .SaveBookmark => {
+            let target = if path.is_empty() { screen.browser.directory.path.clone() } else { path.clone() }
+            screen.prompt = .Some(Prompt { kind: .BookmarkName, title: "Bookmark name (blank saves current directory)", path: target })
+        },
+        .RemoveBookmark => screen.prompt = .Some(Prompt { kind: .RemoveBookmark, title: "Enter the name of the bookmark to remove" }),
+        .ClearHistory => screen.prompt = .Some(Prompt { kind: .ClearHistory, title: "Type YES to clear stored history" }),
+        .Retention => screen.prompt = .Some(Prompt { kind: .Retention, title: "History retention (0–1000; 0 disables)", text: "${screen.workspace.retention}" }),
+        .Git => { screen.git_enabled = !screen.git_enabled; screen.git_path = "" },
+        .Mark => toggle_mark(mut screen),
+        .ClearMarks => screen.browser.marks = Set.new<str>(),
+        .Copy => prepare_operation(mut screen, .Copy, path),
+        .Move => prepare_operation(mut screen, .Move, path),
+        .Rename => prepare_operation(mut screen, .Rename, path),
+        .Duplicate => prepare_operation(mut screen, .Duplicate, path),
+        .Delete => prepare_operation(mut screen, .Delete, path),
+    }
+    .Redraw
+}
+
+priv fn panel_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) -> tui.Action needs { std.sys.Fs } {
+    let .Some(panel) = std.mem.take(mut screen.panel) else { return .None }
+    if key_is(ev, terminal.KEY_ESCAPE) { return .Redraw }
+    let matches = panel_matches(panel)
+    if key_is(ev, terminal.KEY_UP) || key_is(ev, terminal.KEY_PAGE_UP) {
+        let count = if key_is(ev, terminal.KEY_PAGE_UP) { screen.rows } else { 1 }
+        panel.selected -= std.num.min(panel.selected, count)
+    } else if key_is(ev, terminal.KEY_DOWN) || key_is(ev, terminal.KEY_PAGE_DOWN) {
+        let count = if key_is(ev, terminal.KEY_PAGE_DOWN) { screen.rows } else { 1 }
+        if !matches.is_empty() { panel.selected = std.num.min(matches.len() - 1, panel.selected + count) }
+    } else if key_is(ev, terminal.KEY_ENTER) && !matches.is_empty() && !(panel.mode is .Report) {
+        let row = panel.rows[matches[panel.selected]]
+        if panel.mode is .Commands { return run_palette_action(mut screen, row.action) }
+        if panel.mode is .Trash { prepare_operation(mut screen, .Restore, row.value) }
+        else { visit_location(mut screen, row.value) }
+        return .Redraw
+    } else if edit_term(panel.text, ev, input) is .Some(text) {
+        panel.text = move text
+        panel.selected = 0
+    }
+    screen.panel = .Some(move panel)
+    .Redraw
+}

@@ -30,6 +30,10 @@ try {
         throw "Tag $env:GITHUB_REF_NAME does not match v$version."
     }
 
+    if ((& .\build\hound.exe browse --help | Out-String) -notmatch '--palette') {
+        throw 'The packaged executable is missing the browser command palette option.'
+    }
+
     & $InnoCompiler "/DReleaseVersion=$version" (Join-Path $PSScriptRoot 'Bloodhound.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (exit $LASTEXITCODE)." }
 

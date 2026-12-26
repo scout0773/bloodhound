@@ -13,6 +13,15 @@ priv struct Browser {
     hidden: bool = false,
     selected: u64 = 0,
     status: str = "",
+    back: Vec<NavigationPoint> = [],
+    forward: Vec<NavigationPoint> = [],
+    marks: Set<str> = Set.new<str>(),
+}
+
+priv struct NavigationPoint { path: str, selected: str, filter: str }
+
+priv fn is_hound_storage(name: str) -> bool {
+    name.starts_with(".bloodhound-trash.blood-tmp-") || name.starts_with(".bloodhound-copy.blood-tmp-")
 }
 
 priv fn load_directory(path: str) -> DirectoryView needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -43,6 +52,7 @@ priv fn Browser.rebuild(mut b: Browser, preferred: str) {
     let query = Query { text: b.filter.clone() }
     for i in 0..b.directory.entries.len() {
         let entry = b.directory.entries[i]
+        if is_hound_storage(entry.name) { continue }
         if !(entry.kind is .File | .Dir) { continue }
         if !b.hidden && (entry.hidden || entry.name.starts_with(".")) { continue }
         if !b.filter.is_empty() && !query.matches(entry.name) { continue }
@@ -57,7 +67,7 @@ pub fn Browser.set_filter(mut b: Browser, move filter: str) {
     b.rebuild("")
 }
 
-priv fn Browser.selected_name(b: Browser) -> str {
+pub fn Browser.selected_name(b: Browser) -> str {
     if b.visible.is_empty() { "" } else { b.directory.entries[b.visible[b.selected]].name.clone() }
 }
 
@@ -77,15 +87,46 @@ pub fn Browser.toggle_hidden(mut b: Browser) {
     b.rebuild(preferred)
 }
 
-priv fn Browser.change(mut b: Browser, path: str, preferred: str, reset_filter: bool) needs { std.sys.Fs } {
+pub fn Browser.change(mut b: Browser, path: str, preferred: str, reset_filter: bool) needs { std.sys.Fs } {
     try {
         let updated = load_directory(path)?
+        if updated.path != b.directory.path {
+            let previous = b.location()
+            if b.back.len() >= 200 { b.back = b.back.slice(1, b.back.len()) }
+            b.back.push(move previous)
+            b.forward.clear()
+            b.marks = Set.new<str>()
+        }
         b.directory = updated
         if reset_filter { b.filter = "" }
         b.status = ""
         b.rebuild(preferred)
     } catch {
         std.sys.IoError { kind, .. } => b.status = std.sys.IoKind.message(kind),
+    }
+}
+
+priv fn Browser.location(b: Browser) -> NavigationPoint {
+    NavigationPoint { path: b.directory.path.clone(), selected: b.selected_name(), filter: b.filter.clone() }
+}
+
+pub fn Browser.travel(mut b: Browser, backwards: bool) needs { std.sys.Fs } {
+    let point = if backwards { try b.back.pop() } else { try b.forward.pop() }
+    let .Ok(place) = point else { b.status = "No further navigation history"; return }
+    try {
+        let updated = load_directory(place.path)?
+        let previous = b.location()
+        if backwards { b.forward.push(move previous) } else { b.back.push(move previous) }
+        b.directory = updated
+        b.filter = place.filter.clone()
+        b.rebuild(place.selected)
+        b.marks = Set.new<str>()
+        b.status = ""
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if backwards { b.back.push(place.clone()) } else { b.forward.push(place.clone()) }
+            b.status = std.sys.IoKind.message(kind)
+        },
     }
 }
 

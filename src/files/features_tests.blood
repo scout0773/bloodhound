@@ -1,0 +1,135 @@
+namespace bloodhound
+
+test "structured queries preserve quotes and reject invalid metadata" {
+    let filters = parse_advanced("ext:.txt path:\"folder name\" size:>=2KiB modified:<=2026-12-26 content:\"A phrase\"")?
+    assert filters.len() == 5
+    let .Path(path) = filters[1] else { assert false; return }
+    assert path == "folder name"
+    let .Size { op, bytes } = filters[2] else { assert false; return }
+    assert op is .AtLeast
+    assert bytes == 2048
+    assert (try parse_advanced("modified:2026-02-30")).is_err()
+    assert (try parse_advanced("content:\"unclosed")).is_err()
+    assert (try parse_advanced("size:18446744073709551615GiB")).is_err()
+}
+
+test "search finds content across chunks and skips binary files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, TerminalSink } {
+        std.sys.Fs.make_dir_all("/fixture")?
+        let text = std.bytes.Bytes.with_capacity(READ_CHUNK + 12)
+        for _ in 0..READ_CHUNK - 2 { text.push_byte('x') }
+        text.push_str("Needle")
+        std.sys.Fs.write("/fixture/a.txt", text.view_of().to_vec())?
+        text.push_byte(0)
+        std.sys.Fs.write("/fixture/b.txt", text.view_of().to_vec())?
+        std.sys.write_text("/fixture/c.md", "Needle")?
+        let query = Query { text: "", mode: .Exact, predicates: parse_advanced("ext:txt content:needle size:>64KiB")? }
+        let stats = search("/fixture", query, .{})?
+        assert stats.matches == 1
+    }
+}
+
+test "tabs preserve selection, scroll, query and independent navigation" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        Browser.down(mut screen.browser, 1)
+        screen.first = 1
+        screen.picker.term = "main"
+        open_tab(mut screen, "/workspace/build")
+        assert screen.tab == 1
+        assert screen.browser.directory.path.ends_with("build")
+        assert screen.picker.term.is_empty()
+        cycle_tab(mut screen, true)
+        assert Browser.selected_name(screen.browser) == "src"
+        assert screen.first == 1
+        assert screen.picker.term == "main"
+        let _ = Browser.activate(mut screen.browser, false)
+        Browser.travel(mut screen.browser, true)
+        assert Browser.selected_name(screen.browser) == "src"
+        Browser.travel(mut screen.browser, false)
+        assert screen.browser.directory.path.ends_with("src")
+        close_tab(mut screen)
+        assert screen.tabs.len() == 1
+        assert screen.browser.directory.path.ends_with("build")
+    }
+}
+
+test "palette search invokes browser actions on the current selection" {
+    provide { std.sys.MemFs } {
+        browser_fixture()?
+        let screen = BrowseScreen { browser: Browser.open("/workspace", false)? }
+        assert press(mut screen, ':') is .Redraw
+        for key in "inspect".chars() { assert press(mut screen, key) is .Redraw }
+        assert press(mut screen, terminal.KEY_ENTER) is .Redraw
+        let .Some(preview) = screen.preview else { assert false; return }
+        assert preview.metadata[0] == "Type: Directory"
+    }
+}
+
+test "workspace persistence shares named favorites and enforces retention" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("hound-workspace-test")?
+        defer tmp.close_quiet()
+        let path = tmp.join("workspace.json")?
+        let state = update_workspace(path, { mut state =>
+            add_bookmark(mut state, "Notes", "/notes", true, 5)?
+            remember(mut state, "/notes", .Directory)
+            remember(mut state, "/readme", .Opened)
+            set_retention(mut state, 1)?
+        })?
+        assert state.history.len() == 1
+        let saved = load_workspace(path)?
+        assert saved.history[0].kind is .Opened
+        assert saved.bookmarks[0].favorite
+        assert saved.bookmarks[0].key == 5
+        let conflict: Option<Workspace> = try update_workspace(path, { mut state => add_bookmark(mut state, "Other", "/other", false, 5)? })
+        assert conflict.is_none()
+        assert load_workspace(path)?.bookmarks.len() == 1
+    }
+}
+
+test "duplicate scans separate same-size files by digest" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, TerminalSink } {
+        std.sys.Fs.make_dir_all("/fixture")?
+        std.sys.write_text("/fixture/a", "matching")?
+        std.sys.write_text("/fixture/b", "matching")?
+        std.sys.write_text("/fixture/c", "distinct")?
+        let groups = find_duplicates("/fixture", false)?
+        assert groups.len() == 1
+        assert groups[0].bytes == 8
+        assert groups[0].hash.len() == 64
+        assert groups[0].paths.len() == 2
+        assert groups[0].paths[0].ends_with("a")
+        assert groups[0].paths[1].ends_with("b")
+    }
+}
+
+test "Git porcelain parser preserves paths and aggregates child status" {
+    let status = parse_git_status(b" M src/my file\x00?? src/tests/a\x00 M src/tests/b\x00A  elsewhere\x00", "src/")
+    assert (status.by_name.lookup("my file") ?? "") == " M"
+    assert (status.by_name.lookup("tests") ?? "") == "**"
+    assert status.by_name.len() == 2
+}
+
+test "recoverable deletion restores without replacing a conflicting path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, RenameNative } {
+        let tmp = std.test.TempDir.with_prefix("hound-transfer-test")?
+        defer tmp.close_quiet()
+        let source = tmp.join("notes.txt")?
+        std.sys.write_text(source, "original")?
+        let deletion = plan_transfers(.Delete, [source.clone()], "")?
+        let payload = apply_transfer(.Delete, deletion[0])?
+        assert (try std.sys.Fs.lstat(source)).is_err()
+        assert std.sys.Fs.read_text(payload)? == "original"
+        std.sys.write_text(source, "collision")?
+        let blocked = plan_transfers(.Restore, [payload.clone()], "")?
+        assert (try validate_transfers(.Restore, blocked, true)).is_err()
+        assert std.sys.Fs.read_text(source)? == "collision"
+        std.sys.Fs.remove(source)?
+        let restore = plan_transfers(.Restore, [payload.clone()], "")?
+        let _ = apply_transfer(.Restore, restore[0])?
+        assert std.sys.Fs.read_text(source)? == "original"
+        assert (try std.sys.Fs.lstat(payload)).is_err()
+    }
+}

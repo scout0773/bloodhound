@@ -5,6 +5,17 @@ namespace bloodhound
 pub enum Command {
     Search(SearchArgs),
     Browse(BrowseArgs),
+    Bookmark(BookmarkArgs),
+    History(HistoryArgs),
+    Copy(TransferArgs),
+    Move(TransferArgs),
+    Rename(RenameArgs),
+    Delete(DeleteArgs),
+    Duplicate(PathsArgs),
+    Restore(PathsArgs),
+    Duplicates(DuplicateScanArgs),
+    Inspect(InspectArgs),
+    GitStatus(GitArgs),
 }
 
 @derive(cli.Command)
@@ -16,6 +27,10 @@ pub struct BrowseArgs {
     pick_to: Option<str>,
     @cli.Command(value_name: "QUERY", help: "Start in the recursive file finder with this query")
     find: Option<str>,
+    @cli.Command(value_name: "DIR", help: "Open an additional tab (repeatable)")
+    tab: Vec<str>,
+    @cli.Command(help: "Start with the command palette open")
+    palette: cli.Toggle,
     @cli.Command(positional: true, value_name: "ROOT", default: ".")
     root: str,
 }
@@ -47,6 +62,10 @@ priv struct SearchArgs {
     max_depth: Option<u64>,
     @cli.Command(short: "n", value_name: "N", help: "Stop after N matches")
     limit: Option<u64>,
+    @cli.Command(conflicts: "content", help: "Parse name:, path:, ext:, size:, modified:, and content: terms")
+    advanced: cli.Toggle,
+    @cli.Command(help: "Search file contents for the literal query")
+    content: cli.Toggle,
     @cli.Command(positional: true, value_name: "QUERY")
     query: str,
     @cli.Command(positional: true, value_name: "ROOT", default: ".")
@@ -91,13 +110,14 @@ priv fn run_search(args: SearchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio }
         std.text.replace_ascii_byte(args.query, '/', '\\')
     } else { args.query.clone() }
     let query = Query {
-        text,
+        text: if args.advanced.on || args.content.on { "" } else { text },
         mode: if args.exact.on { .Exact } else if args.fuzzy.on { .Fuzzy } else { .Partial },
         case_sensitive: args.case_sensitive.on,
         full_path: args.full_path.on,
         kind: if args.files.on { .Files } else if args.dirs.on { .Directories } else { .Both },
         extensions: extensions(args.extension, "--extension")?,
         excluded_extensions: extensions(args.exclude_extension, "--exclude-extension")?,
+        predicates: if args.advanced.on { parse_advanced(args.query)? } else if args.content.on { [.Content(args.query.clone())] } else { [] },
     }
     let options = SearchOptions {
         max_depth: args.max_depth ?? std.u64.MAX,
@@ -110,8 +130,8 @@ priv fn run_search(args: SearchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     let elapsed_ms = (std.perf.now_ns() - started).to_f64() / 1_000_000.0
     let stopped = if stats.limit_reached { " (limit reached)" } else { "" }
     std.sys.Stdio.eprintln("${stats.matches} matches; ${stats.files_examined} files and ${stats.directories_examined} directories examined; ${stats.directories_listed} directories listed; $elapsed_ms ms$stopped")
-    if stats.unreadable_dirs > 0 || stats.unrepresentable_names > 0 {
-        std.sys.Stdio.eprintln("Incomplete search: ${stats.unreadable_dirs} unreadable directories; ${stats.unrepresentable_names} unrepresentable names")
+    if stats.unreadable_dirs > 0 || stats.unrepresentable_names > 0 || stats.unreadable_files > 0 {
+        std.sys.Stdio.eprintln("Incomplete search: ${stats.unreadable_dirs} unreadable directories; ${stats.unrepresentable_names} unrepresentable names; ${stats.unreadable_files} unreadable entries")
         return 1
     }
     0
@@ -120,7 +140,7 @@ priv fn run_search(args: SearchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio }
 pub fn parse_command(args: Vec<str>) -> Option<Command> needs { std.sys.Stdio } fails { CliExit } {
     try {
         let words: Vec<str> = if args.is_empty() { ["browse"] } else { args.clone() }
-        .Some(cli.parse_versioned<Command>("hound", "Bloodhound 0.2.0", words)?)
+        .Some(cli.parse_versioned<Command>("hound", "Bloodhound 0.3.0", words)?)
     } catch {
         cli.Usage { kind, message, code, .. } => {
             if kind is .Error {

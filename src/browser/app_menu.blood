@@ -155,6 +155,7 @@ priv fn apply_app_action(mut screen: BrowseScreen) needs { std.sys.Fs, FileOpene
             let outcome = try {
                 check_open_file(path)?
                 FileOpener.launch(path, app)?
+                record_visit(mut screen, path, .Opened)
                 "Sent to ${app.label}"
             } catch {
                 OpenError { message } => message,

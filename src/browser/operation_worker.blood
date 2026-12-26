@@ -1,0 +1,33 @@
+namespace bloodhound
+
+priv struct OperationJob { op: FileOperation, plan: Vec<Transfer> }
+
+priv struct OperationResult {
+    lines: Vec<str> = [],
+    errors: u64 = 0,
+}
+
+priv fn operation_worker(requests: std.sync.Channel<OperationJob>, outbox: std.sync.Channel<PickerUpdate>,
+    waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys, RenameNative } {
+    let sink = outbox.sink()
+    defer std.sync.Sink.release(move sink)
+    while (try requests.recv()) is .Ok(job) {
+        let result = OperationResult {}
+        let total = job.plan.len()
+        for i in 0..total {
+            let item = job.plan[i]
+            let progress = "${i + 1}/$total ${file_operation_label(job.op)} ${display_path(item.source)}"
+            if !send_update(sink, waker, .OperationProgress(progress)) { return }
+            try {
+                let path = apply_transfer(job.op, item)?
+                result.lines.push("OK  ${display_path(path)}")
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    result.errors += 1
+                    result.lines.push("Error  ${display_path(path)}: ${std.sys.IoKind.message(kind)}")
+                },
+            }
+        }
+        if !send_update(sink, waker, .OperationDone(move result)) { return }
+    }
+}

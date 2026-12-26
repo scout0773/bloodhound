@@ -23,11 +23,18 @@ fi
 
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' 0
-touch "$fixture/sample.txt"
+printf 'release smoke test\n' > "$fixture/sample.txt"
 ./build/hound browse --help > "$fixture/help"
-grep -q -- '--find' "$fixture/help"
+grep -q -- '--palette' "$fixture/help"
 ./build/hound search --exact --files sample.txt "$fixture" > "$fixture/result"
 grep -q '/sample.txt$' "$fixture/result"
+./build/hound search --advanced 'ext:txt content:"smoke test"' "$fixture" > "$fixture/result"
+grep -q '/sample.txt$' "$fixture/result"
+./build/hound rename "$fixture/sample.txt" renamed.txt > "$fixture/result"
+trashed=$(./build/hound delete --yes "$fixture/renamed.txt")
+test ! -e "$fixture/renamed.txt"
+./build/hound restore "$trashed" > "$fixture/result"
+grep -q 'release smoke test' "$fixture/renamed.txt"
 
 mkdir -p build/release
 archive="build/release/Bloodhound-$version-$platform.tar.gz"

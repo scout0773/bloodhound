@@ -5,6 +5,7 @@ priv const MAX_FILTER_BYTES: u64 = 1024
 pub fn run_browse_command(args: BrowseArgs) -> u8 needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
     std.tasks.Tasks, terminal.TermWakeSys, FileOpener,
+    std.sys.Process, RenameNative,
 } {
     if args.root.is_empty() || (args.pick_to is .Some(file) && file.is_empty()) {
         std.sys.Stdio.eprintln("bloodhound: root and --pick-to paths must not be empty")
@@ -35,6 +36,19 @@ priv struct BrowseScreen {
     help: bool = false,
     picker: Picker = Picker {},
     request: Option<PickerRequest> = .None,
+    tabs: Vec<Option<BrowserTab>> = [.None],
+    tab: u64 = 0,
+    state_path: str = "",
+    workspace: Workspace = Workspace {},
+    panel: Option<Panel> = .None,
+    prompt: Option<Prompt> = .None,
+    report: Option<Panel> = .None,
+    operation: Option<OperationJob> = .None,
+    operation_running: bool = false,
+    progress: str = "",
+    git_enabled: bool = true,
+    git_path: str = "",
+    git_listing: GitListing = GitListing {},
 }
 
 priv struct FileMenu {
@@ -57,6 +71,8 @@ priv fn draw_browser(mut screen: BrowseScreen, mut v: tui.View<PickerUpdate>) {
         return
     }
     screen.rows = v.rows.to_u64() - 5
+    if screen.prompt is .Some(prompt) { draw_prompt(prompt, mut v); return }
+    if screen.panel is .Some(panel) { draw_panel(panel, screen.rows, mut v); return }
     if screen.help {
         draw_help(mut v)
         return
@@ -89,18 +105,22 @@ priv fn draw_browser(mut screen: BrowseScreen, mut v: tui.View<PickerUpdate>) {
     let path = display_path(b.directory.path)
     let filter = if b.filter.is_empty() && !screen.editing { "/  Filter names" } else { "/  ${display_path(b.filter)}" }
     let keys: str = if screen.editing { "Type to filter  Enter apply  Esc clear" } else if v.cols < 75 {
-        "↑↓ Move  f Find  v Preview  ? Help"
-    } else { "↑↓ Move  Enter actions  ← Parent  f Find  / Filter  v Preview  p Pick  ? Help" }
+        "↑↓ Move  f Find  : Commands  ? Help"
+    } else { "↑↓ Move  Enter actions  ← Parent  f Find  v Inspect  Tab Switch  : Commands" }
+    let tabs = "Browse (${screen.tab + 1}/${screen.tabs.len()})"
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        draw_header("Browse", mut v)
+        draw_header(if screen.git_listing.repository && screen.git_enabled { "$tabs · Git" } else { tabs }, mut v)
         v.text(" $path", .{ width: .Fill, cut: .Left, dim: true })
         v.text(" $filter", .{ width: .Fill, bold: screen.editing, dim: !screen.editing })
         v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
             for row in first..std.num.min(total, first + screen.rows) {
                 let entry = b.directory.entries[b.visible[row]]
-                let mark: str = if row == b.selected { ">" } else { " " }
+                let checked = b.marks.len() > 0 && b.marks.contains(host_join(b.directory.path, entry.name))
+                let mark: str = if checked { "*" } else if row == b.selected { ">" } else { " " }
                 let kind: str = if entry.kind is .Dir { "DIR " } else { "    " }
-                v.text("$mark $kind ${display_path(entry.name)}", .{
+                let status = if screen.git_enabled && screen.git_path == b.directory.path { screen.git_listing.by_name.lookup(entry.name) ?? "" } else { "" }
+                let badge = if status.is_empty() { "" } else { "[$status] " }
+                v.text("$mark $kind$badge${display_path(entry.name)}", .{
                     width: .Fill, reverse: row == b.selected, bold: entry.kind is .Dir,
                 })
             }
@@ -110,17 +130,19 @@ priv fn draw_browser(mut screen: BrowseScreen, mut v: tui.View<PickerUpdate>) {
             }
         }
         let hidden: str = if b.hidden { "hidden shown" } else { "hidden off" }
-        let notice: str = if !b.status.is_empty() { "  |  ${b.status}" } else if b.directory.skipped_names > 0 {
+        let notice: str = if !screen.progress.is_empty() { "  |  ${screen.progress}" }
+            else if !b.status.is_empty() { "  |  ${display_path(b.status)}" } else if b.directory.skipped_names > 0 {
             "  |  ${b.directory.skipped_names} names skipped (not UTF-8)"
         } else { "" }
-        v.text(" $selected/$total  ·  $hidden$notice", .{ width: .Fill, bold: true })
+        let marked = if b.marks.len() > 0 { "  ·  ${b.marks.len()} marked" } else { "" }
+        v.text(" $selected/$total  ·  $hidden$marked$notice", .{ width: .Fill, bold: true })
         v.text(" $keys", .{ width: .Fill, dim: true })
     }
 }
 
 priv fn draw_file_menu(menu: FileMenu, mut v: tui.View<PickerUpdate>) {
     let open: str = if menu.available() { "Open with...  [o]" } else { "Open with...  (unavailable)" }
-    let labels: [str; 4] = [open, "Reveal in folder  [g]", "Pick path  [p]", "Preview text  [v]"]
+    let labels: [str; 4] = [open, "Reveal in folder  [g]", "Pick path  [p]", "Inspect / preview  [v]"]
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         draw_header("File actions", mut v)
         v.text(" ${display_path(menu.path)}", .{ width: .Fill, cut: .Left, dim: true })
@@ -128,7 +150,7 @@ priv fn draw_file_menu(menu: FileMenu, mut v: tui.View<PickerUpdate>) {
             let mark: str = if row == menu.selected { ">" } else { " " }
             v.text("$mark ${labels[row]}", .{ width: .Fill, reverse: row == menu.selected })
         }
-        let footer = if menu.status.is_empty() { "Enter choose  Esc back" } else { display_path(menu.status) }
+        let footer = if menu.status.is_empty() { "Enter choose  : Commands  Esc back" } else { display_path(menu.status) }
         v.text(" $footer", .{ width: .Fill, dim: menu.status.is_empty() })
     }
 }
@@ -141,7 +163,8 @@ priv fn draw_picker(mut screen: BrowseScreen, mut v: tui.View<PickerUpdate>) {
     let flavor = std.path.host_flavor()
     let help: str = if p.editing { "Type to search  Enter run  Esc back" } else { "↑↓ Move  Enter actions  v Preview  g Reveal  / Edit  Esc back" }
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        draw_header("Find in tree", mut v)
+        let title = if p.mode is .Content { "Search contents" } else if p.mode is .Duplicates { "Duplicate files" } else { "Find in tree" }
+        draw_header(title, mut v)
         v.text(" ${display_path(screen.browser.directory.path)}", .{ width: .Fill, cut: .Left, dim: true })
         v.text(" f  ${display_path(p.term)}", .{ width: .Fill, bold: p.editing })
         v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
@@ -151,11 +174,12 @@ priv fn draw_picker(mut screen: BrowseScreen, mut v: tui.View<PickerUpdate>) {
                 let parent = std.path.parent_in(flavor, path) ?? ""
                 let folder = std.path.relative_in(flavor, screen.browser.directory.path, parent)
                 let mark: str = if i == p.selected { ">" } else { " " }
-                v.text("$mark ${display_path(name)}  |  ${display_path(folder)}", .{ width: .Fill, reverse: i == p.selected })
+                let label = if i < p.labels.len() { "[${p.labels[i]}] " } else { "" }
+                v.text("$mark $label${display_path(name)}  |  ${display_path(folder)}", .{ width: .Fill, reverse: i == p.selected })
             }
             if total == 0 && !p.editing && !p.searching { v.text(" No files to show", .{ dim: true }) }
         }
-        v.text(" $count/$total  ·  ${p.notice}", .{ width: .Fill, bold: true })
+        v.text(" $count/$total  ·  ${display_path(p.notice)}", .{ width: .Fill, bold: true })
         v.text(" $help", .{ width: .Fill, dim: true })
     }
 }
@@ -169,42 +193,46 @@ priv fn draw_header(title: str, mut v: tui.View<PickerUpdate>) {
 
 priv fn draw_preview(preview: Preview, mut v: tui.View<PickerUpdate>) {
     let rows = v.rows.to_u64() - 5
-    let total = preview.lines.len()
+    let content = inspector_rows(preview)
+    let total = content.len()
     let first = std.num.min(preview.first, if total > rows { total - rows } else { 0 })
     let end = std.num.min(total, first + rows)
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        draw_header("Preview", mut v)
+        draw_header(if preview.inspecting { "Inspector · Metadata" } else if preview.lines.is_empty() && !preview.hex.is_empty() { "Inspector · Hex Preview" } else { "Inspector · Preview" }, mut v)
         v.text(" ${display_path(preview.path)}", .{ width: .Fill, cut: .Left, dim: true })
         v.text(" ${preview.detail}", .{ width: .Fill, dim: true })
         v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
             for i in first..end {
                 v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
-                    v.text("${i + 1}", .{ width: .Fixed(4), align: .End, dim: true })
-                    v.text(preview.lines[i], .{ width: .Fill })
+                    if !preview.inspecting && !preview.lines.is_empty() { v.text("${i + 1}", .{ width: .Fixed(4), align: .End, dim: true }) }
+                    v.text(content[i], .{ width: .Fill })
                 }
             }
             if total == 0 { v.text(" ${preview.notice}", .{ width: .Fill }) }
         }
         let range = if total > 0 { "  |  Lines ${first + 1}-$end of $total" } else { "" }
         v.text(" ${preview.notice}$range", .{ width: .Fill, bold: true })
-        v.text(" ↑↓ Scroll  PgUp/PgDn Page  Enter actions  Esc back", .{ width: .Fill, dim: true })
+        v.text(" ↑↓ Scroll  i Metadata/preview  Enter actions  Esc back", .{ width: .Fill, dim: true })
     }
 }
 
 priv fn draw_help(mut v: tui.View<PickerUpdate>) {
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         draw_header("Keyboard guide", mut v)
-        if v.rows >= 8 {
+        if v.rows >= 11 {
             v.text(" ↑↓ / j k     Move or scroll", .{ width: .Fill })
             v.text(" Enter        Enter folder or show file actions", .{ width: .Fill })
             v.text(" ← / h        Parent folder", .{ width: .Fill })
-            v.text(" /  Filter    f  Find recursively    v  Preview", .{ width: .Fill })
+            v.text(" / Filter    f Find    F Content    v Inspect", .{ width: .Fill })
+            v.text(" : / Ctrl+P  Command palette     Space  Mark", .{ width: .Fill })
+            v.text(" t / Tab     New / next tab      [ ]  Back / forward", .{ width: .Fill })
+            v.text(" b Bookmarks    B Save    1–9 Jump    H History", .{ width: .Fill })
             v.text(" p  Pick      g  Reveal (results)    o  Open (actions)", .{ width: .Fill })
             v.text(" .  Hidden    r  Refresh             q  Quit", .{ width: .Fill })
         } else {
             v.text(" ↑↓ Move   Enter Select", .{ width: .Fill })
             v.text(" ← Parent  f Find  / Filter", .{ width: .Fill })
-            v.text(" v Preview  p Pick  q Quit", .{ width: .Fill })
+            v.text(" : Commands  Tab Switch  v Inspect", .{ width: .Fill })
         }
         v.text(" Esc / ?  Close guide", .{ width: .Fill, bold: true })
     }
@@ -262,13 +290,15 @@ priv fn edit_term(term: str, ev: terminal.Event, input: [u8]) -> Option<str> {
     .None
 }
 
-priv fn choose_path(mut screen: BrowseScreen, path: str) -> tui.Action {
+priv fn choose_path(mut screen: BrowseScreen, path: str) -> tui.Action needs { std.sys.Fs } {
+    if screen.operation_running { screen.browser.status = "Wait for the current file operation to finish"; return .Redraw }
     if terminal.has_term_hazard(path) {
         if screen.menu is .Some(menu) {
             screen.menu = .Some(FileMenu { path: menu.path.clone(), selected: menu.selected, status: "Cannot print a path containing terminal controls" })
         } else { screen.browser.status = "Cannot print a path containing terminal controls" }
         return .Redraw
     }
+    record_file_visit(mut screen, path)
     screen.picked = .Some(path.clone())
     .Quit
 }
@@ -301,7 +331,8 @@ priv fn menu_event(mut screen: BrowseScreen, move menu: FileMenu, ev: terminal.E
             }
             menu.status = "Open with requires Windows and a document file"
         } else if choice == 3 {
-            screen.preview = .Some(show_preview(menu.path))
+            inspect_selection(mut screen, menu.path)
+            record_file_visit(mut screen, menu.path)
             return .Redraw
         } else {
             let path = menu.path.clone()
@@ -318,11 +349,16 @@ priv fn menu_event(mut screen: BrowseScreen, move menu: FileMenu, ev: terminal.E
 
 priv fn preview_event(mut screen: BrowseScreen, move preview: Preview, ev: terminal.Event) -> tui.Action {
     if key_is(ev, terminal.KEY_ESCAPE) || key_is(ev, 'v') { return .Redraw }
-    let size = preview.lines.len()
+    let size = inspector_rows(preview).len()
     let last = if size > screen.rows { size - screen.rows } else { 0 }
     let first = std.num.min(preview.first, last)
-    if key_is(ev, terminal.KEY_ENTER) {
-        screen.menu = .Some(FileMenu { path: preview.path.clone() })
+    if key_is(ev, 'i') {
+        if !preview.metadata.is_empty() && !preview.detail.is_empty() {
+            preview.inspecting = !preview.inspecting
+            preview.first = 0
+        }
+    } else if key_is(ev, terminal.KEY_ENTER) {
+        if !preview.detail.is_empty() { screen.menu = .Some(FileMenu { path: preview.path.clone() }) }
     } else if key_is(ev, terminal.KEY_UP) || key_is(ev, 'k') || key_is(ev, terminal.KEY_PAGE_UP) {
         let step = if key_is(ev, terminal.KEY_PAGE_UP) { screen.rows } else { 1 }
         preview.first = first - std.num.min(first, step)
@@ -361,7 +397,7 @@ priv fn picker_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) 
         } else if edit_term(screen.picker.term, ev, input) is .Some(term) {
             screen.picker.term = move term
         } else { return .None }
-    } else if key_is(ev, '/') {
+    } else if key_is(ev, '/') && !(screen.picker.mode is .Duplicates) {
         screen.picker.editing = true
         screen.picker.searching = false
         screen.picker.id += 1
@@ -379,18 +415,46 @@ priv fn picker_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) 
     } else if key_is(ev, terminal.KEY_ENTER) || key_is(ev, 'p') || key_is(ev, 'g') || key_is(ev, 'v') {
         if screen.picker.results.is_empty() { return .None }
         let path = screen.picker.results[screen.picker.selected].clone()
+        record_file_visit(mut screen, path)
         if key_is(ev, 'p') { return pick_file(mut screen, path) }
         if key_is(ev, 'g') { return reveal_path(mut screen, path) }
-        if key_is(ev, 'v') { screen.preview = .Some(show_preview(path)) }
+        if key_is(ev, 'v') { inspect_selection(mut screen, path) }
         else { screen.menu = .Some(FileMenu { path }) }
     } else { return .None }
     .Redraw
 }
 
 priv fn browse_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) -> tui.Action needs { std.sys.Fs } {
-    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return .Quit }
+    let previous = screen.browser.directory.path.clone()
+    let old_tab = screen.tab
+    let action = browser_key(mut screen, ev, input)
+    if previous != screen.browser.directory.path || old_tab != screen.tab {
+        if old_tab == screen.tab { screen.first = 0 }
+        let path = screen.browser.directory.path.clone()
+        record_visit(mut screen, path, .Directory)
+    }
+    action
+}
+
+priv fn browser_key(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) -> tui.Action needs { std.sys.Fs } {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return if screen.operation_running { .None } else { .Quit } }
+    if screen.prompt.is_some() { return prompt_event(mut screen, ev, input) }
+    if screen.panel.is_some() { return panel_event(mut screen, ev, input) }
+    if !screen.editing && !screen.picker.editing && !screen.help && screen.app_menu.is_none() {
+        if key_is(ev, ':') || tui.matches_chord(tui.chord(':', terminal.MOD_SHIFT), ev) || tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) {
+            show_commands(mut screen)
+            return .Redraw
+        }
+        if screen.menu.is_none() && screen.preview.is_none() {
+            if key_is(ev, terminal.KEY_TAB) || tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) {
+                cycle_tab(mut screen, !key_is(ev, terminal.KEY_TAB))
+                return .Redraw
+            }
+            if key_is(ev, ' ') && (!screen.picker.active || !screen.picker.results.is_empty()) { toggle_mark(mut screen); return .Redraw }
+        }
+    }
     if screen.help {
-        if key_is(ev, 'q') { return .Quit }
+        if key_is(ev, 'q') && !screen.operation_running { return .Quit }
         if help_key(ev) || key_is(ev, terminal.KEY_ESCAPE) {
             screen.help = false
             return .Redraw
@@ -404,29 +468,43 @@ priv fn browse_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) 
     if screen.app_menu is .Some(_) { return app_menu_event(mut screen, ev, input) }
     if screen.menu is .Some(_) {
         let .Some(menu) = std.mem.take(mut screen.menu) else { return .None }
-        if key_is(ev, 'q') { return .Quit }
+        if key_is(ev, 'q') && !screen.operation_running { return .Quit }
         return menu_event(mut screen, move menu, ev)
     }
     if screen.preview is .Some(_) {
-        if key_is(ev, 'q') { return .Quit }
+        if key_is(ev, 'q') && !screen.operation_running { return .Quit }
         let .Some(preview) = std.mem.take(mut screen.preview) else { return .None }
         return preview_event(mut screen, move preview, ev)
     }
     if screen.picker.active {
-        if !screen.picker.editing && key_is(ev, 'q') { return .Quit }
+        if !screen.picker.editing && key_is(ev, 'q') && !screen.operation_running { return .Quit }
         return picker_event(mut screen, ev, input)
     }
     if screen.editing { return filter_key(mut screen, ev, input) }
-    if key_is(ev, 'q') { return .Quit }
+    if key_is(ev, 'q') { return if screen.operation_running { .None } else { .Quit } }
     if key_is(ev, terminal.KEY_ESCAPE) {
-        if screen.browser.filter.is_empty() { return .Quit }
+        if screen.browser.filter.is_empty() { return if screen.operation_running { .None } else { .Quit } }
         Browser.set_filter(mut screen.browser, "")
     } else if key_is(ev, '/') {
         screen.editing = true
     } else if key_is(ev, 'f') {
-        screen.picker.active = true
-        screen.picker.editing = true
-        screen.picker.notice = "Search filenames below this folder"
+        start_finder(mut screen, .Names)
+    } else if shifted_letter(ev, 'F', 'f') {
+        start_finder(mut screen, .Content)
+    } else if key_is(ev, 't') {
+        return run_palette_action(mut screen, .NewTab)
+    } else if key_is(ev, 'w') {
+        close_tab(mut screen)
+    } else if key_is(ev, 'b') {
+        show_locations(mut screen, .Bookmarks)
+    } else if shifted_letter(ev, 'B', 'b') {
+        return run_palette_action(mut screen, .SaveBookmark)
+    } else if shifted_letter(ev, 'H', 'h') {
+        show_locations(mut screen, .History)
+    } else if key_is(ev, '[') || key_is(ev, ']') {
+        Browser.travel(mut screen.browser, key_is(ev, '['))
+    } else if ev is .Key { code, .. } && code >= '1' && code <= '9' && key_is(ev, code) {
+        go_shortcut(mut screen, (code - '0').to_u64())
     } else if key_is(ev, terminal.KEY_UP) || key_is(ev, 'k') {
         Browser.up(mut screen.browser, 1)
     } else if key_is(ev, terminal.KEY_DOWN) || key_is(ev, 'j') {
@@ -439,21 +517,30 @@ priv fn browse_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) 
         Browser.parent(mut screen.browser)
     } else if key_is(ev, 'r') {
         Browser.refresh(mut screen.browser)
+        screen.git_path = ""
     } else if key_is(ev, '.') {
         Browser.toggle_hidden(mut screen.browser)
     } else if key_is(ev, 'v') {
-        if Browser.activate(mut screen.browser, true) is .Some(path) {
-            if (try std.sys.Fs.lstat(path)) is .Ok(meta) && meta.kind is .File {
-                screen.preview = .Some(show_preview(path))
-            } else { screen.browser.status = "Select a regular file to preview" }
-        }
+        let path = selection_path(screen)
+        inspect_selection(mut screen, path)
+        record_file_visit(mut screen, path)
     } else if key_is(ev, terminal.KEY_ENTER) || key_is(ev, 'p') {
         if Browser.activate(mut screen.browser, key_is(ev, 'p')) is .Some(path) {
             if key_is(ev, 'p') { return choose_path(mut screen, path) }
+            record_file_visit(mut screen, path)
             screen.menu = .Some(FileMenu { path })
         }
     } else { return .None }
     .Redraw
+}
+
+priv fn record_file_visit(mut screen: BrowseScreen, path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) && meta.kind is .File { record_visit(mut screen, path, .File) }
+}
+
+priv fn shifted_letter(ev: terminal.Event, upper: u32, lower: u32) -> bool {
+    key_is(ev, upper) || tui.matches_chord(tui.chord(upper, terminal.MOD_SHIFT), ev) ||
+        tui.matches_chord(tui.chord(lower, terminal.MOD_SHIFT), ev)
 }
 
 // Stage under the requested output directory and publish without replacing any existing file.
@@ -477,17 +564,29 @@ priv fn write_pick(path: str, target: str) needs { std.sys.Fs } fails { std.sys.
 priv fn run_browser(args: BrowseArgs) -> u8 needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
     std.tasks.Tasks, terminal.TermWakeSys, FileOpener,
+    std.sys.Process, RenameNative,
 } fails { std.sys.IoError } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
         std.sys.Stdio.eprintln("bloodhound: browse requires an interactive terminal; use search when piping results")
         return 1
     }
-    let screen = BrowseScreen { browser: Browser.open(args.root, args.hidden.on)? }
+    let screen = BrowseScreen { browser: Browser.open(args.root, args.hidden.on)?, state_path: workspace_path() }
+    let initial = screen.browser.directory.path.clone()
+    record_visit(mut screen, initial, .Directory)
+    for path in args.tab {
+        let before = screen.tab
+        open_tab(mut screen, path)
+        if screen.tab == before { fail std.sys.io(.Invalid, path) }
+        let location = screen.browser.directory.path.clone()
+        record_visit(mut screen, location, .Directory)
+    }
+    switch_tab(mut screen, 0)
     if args.find is .Some(query) {
         screen.picker.active = true
         screen.picker.term = query.clone()
         screen.request = Picker.focus(mut screen.picker, screen.browser.directory.path, screen.browser.hidden)
     }
+    if args.palette.on { show_commands(mut screen) }
     let status = terminal_session(mut screen)?
     if status != 0 {
         std.sys.Stdio.eprintln("bloodhound: terminal session failed (status $status)")
@@ -502,6 +601,7 @@ priv fn run_browser(args: BrowseArgs) -> u8 needs {
 priv fn terminal_session(mut screen: BrowseScreen) -> i32 needs {
     std.sys.Fs, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
     std.tasks.Tasks, terminal.TermWakeSys, FileOpener,
+    std.sys.Process, RenameNative,
 } fails { std.sys.IoError } {
     let config = tui.RunConfig { mouse: false, kitty: false, probes: false }
     let rt = tui.Runtime.new<PickerUpdate>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
@@ -521,14 +621,30 @@ priv fn terminal_session(mut screen: BrowseScreen) -> i32 needs {
     if std.mem.take(mut screen.request) is .Some(initial) {
         let _ = requests.try_send(move initial)
     }
+    let operations = std.sync.Channel.new<OperationJob>(1)
+    defer std.sync.Channel.release(operations)
+    let git = git_executable()
+    sync_git(mut screen, git)
     scope {
         let task = fork { picker_worker(requests, inbox, generation, waker) }
+        let operation_task = fork { operation_worker(operations, inbox, waker) }
         let status = tui.run(mut rt, mut screen, config, wake, inbox,
             { mut s, mut v => draw_browser(mut s, mut v) },
-            { mut s, move update => Picker.update(mut s.picker, move update) },
+            { mut s, move update =>
+                let action = apply_browser_update(mut s, move update)
+                sync_git(mut s, git)
+                action
+            },
             { mut s, ev, input =>
                 let action = browse_event(mut s, ev, input)
                 apply_app_action(mut s)
+                sync_git(mut s, git)
+                if std.mem.take(mut s.operation) is .Some(job) {
+                    if operations.try_send(move job).is_err() {
+                        s.operation_running = false
+                        s.browser.status = "Could not queue file operation"
+                    }
+                }
                 std.sync.Shared.with(generation) { value => value.store(s.picker.id, .Release) }
                 if std.mem.take(mut s.request) is .Some(request) {
                     // Keep only the newest request when the worker is busy.
@@ -540,8 +656,23 @@ priv fn terminal_session(mut screen: BrowseScreen) -> i32 needs {
         )
         std.sync.Shared.with(generation) { value => value.store(0, .Release) }
         requests.close()
+        operations.close()
         inbox.close()
         std.tasks.Task.join_ok(move task)
+        std.tasks.Task.join_ok(move operation_task)
         status
     }
+}
+
+priv fn sync_git(mut screen: BrowseScreen, program: str) needs { std.sys.Env, std.sys.Process } {
+    if !screen.git_enabled || program.is_empty() {
+        if !screen.git_path.is_empty() || screen.git_listing.repository {
+            screen.git_path = ""
+            screen.git_listing = GitListing {}
+        }
+        return
+    }
+    if screen.git_path == screen.browser.directory.path { return }
+    screen.git_path = screen.browser.directory.path.clone()
+    screen.git_listing = git_listing(program, screen.git_path)
 }

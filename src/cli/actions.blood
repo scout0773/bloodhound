@@ -1,0 +1,234 @@
+namespace bloodhound
+
+@derive(cli.Command)
+/// List, save, and remove persistent bookmarks.
+priv struct BookmarkArgs {
+    @cli.Command(help: "Save or update a bookmark by name", conflicts: "remove")
+    add: Option<str>,
+    @cli.Command(help: "Path to save (defaults to current directory)")
+    path: Option<str>,
+    @cli.Command(help: "Save as a favorite")
+    favorite: cli.Toggle,
+    @cli.Command(help: "Assign a shortcut from 1 to 9 (0 clears it)")
+    key: Option<u64>,
+    @cli.Command(help: "Remove the named bookmark")
+    remove: Option<str>,
+    @cli.Command(help: "Show favorites only")
+    favorites: cli.Toggle,
+    @cli.Command(positional: true, value_name: "QUERY", default: "")
+    query: str,
+}
+
+@derive(cli.Command)
+/// Search, clear, or configure persistent browsing history.
+priv struct HistoryArgs {
+    @cli.Command(conflicts: "retain", help: "Clear stored history")
+    clear: cli.Toggle,
+    @cli.Command(value_name: "N", help: "Keep up to N entries (0 disables history; maximum 1000)")
+    retain: Option<u64>,
+    @cli.Command(positional: true, value_name: "QUERY", default: "")
+    query: str,
+}
+
+@derive(cli.Command)
+/// Copy or move files and directories. Multiple sources require a destination directory.
+priv struct TransferArgs {
+    @cli.Command(value_name: "PATH", help: "Destination path or directory")
+    to: str,
+    @cli.Command(help: "Confirm replacement of existing regular files")
+    overwrite: cli.Toggle,
+    @cli.Command(positional: true, value_name: "SOURCE")
+    sources: Vec<str>,
+}
+
+@derive(cli.Command)
+/// Rename a file or directory in place.
+priv struct RenameArgs {
+    @cli.Command(help: "Confirm replacement of an existing regular file")
+    overwrite: cli.Toggle,
+    @cli.Command(positional: true, value_name: "SOURCE")
+    source: str,
+    @cli.Command(positional: true, value_name: "NEW_NAME")
+    name: str,
+}
+
+@derive(cli.Command)
+/// Move items to recoverable storage beside their original location.
+priv struct DeleteArgs {
+    @cli.Command(help: "Confirm recoverable deletion")
+    yes: cli.Toggle,
+    @cli.Command(positional: true, value_name: "PATH")
+    paths: Vec<str>,
+}
+
+@derive(cli.Command)
+/// Operate on one or more paths.
+priv struct PathsArgs {
+    @cli.Command(positional: true, value_name: "PATH")
+    paths: Vec<str>,
+}
+
+@derive(cli.Command)
+/// Scan a tree for files with matching sizes and BLAKE3 hashes.
+priv struct DuplicateScanArgs {
+    @cli.Command(short: "H", help: "Include hidden files and directories")
+    hidden: cli.Toggle,
+    @cli.Command(positional: true, value_name: "ROOT", default: ".")
+    root: str,
+}
+
+@derive(cli.Command)
+/// Show filesystem metadata and a bounded text or hex preview.
+priv struct InspectArgs {
+    @cli.Command(help: "Compute the BLAKE3 digest of a regular file")
+    hash: cli.Toggle,
+    @cli.Command(positional: true, value_name: "PATH")
+    path: str,
+}
+
+@derive(cli.Command)
+/// Show Git status for the entries in a directory.
+priv struct GitArgs {
+    @cli.Command(positional: true, value_name: "DIR", default: ".")
+    root: str,
+}
+
+priv fn matches_text(text: str, query: str) -> bool {
+    query.is_empty() || (try std.text.find_fold_from(text, query, 0)).is_ok()
+}
+
+priv fn bookmark_cli(args: BookmarkArgs) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, InvalidArgument } {
+    let file = workspace_path()
+    if args.add is .Some(name) {
+        let path = std.sys.Fs.resolve(args.path ?? ".")?
+        let meta = std.sys.Fs.lstat(path)?
+        if !(meta.kind is .File | .Dir) { fail std.sys.io(.Invalid, path) }
+        let _ = update_workspace(file, { mut state => add_bookmark(mut state, name, path, args.favorite.on, args.key ?? 0)? })?
+        return
+    }
+    if args.path.is_some() || args.key.is_some() || args.favorite.on {
+        fail InvalidArgument { message: "--path, --key, and --favorite require --add" }
+    }
+    if args.remove is .Some(name) {
+        let _ = update_workspace(file, { mut state => remove_bookmark(mut state, name)? })?
+        return
+    }
+    let state = load_workspace(file)?
+    for item in state.bookmarks {
+        if args.favorites.on && !item.favorite { continue }
+        if matches_text(item.name, args.query) || matches_text(item.path, args.query) {
+            let favorite: str = if item.favorite { "*" } else { " " }
+            let key = if item.key == 0 { " " } else { "${item.key}" }
+            std.sys.Stdio.write_out("$favorite$key\t${display_path(item.name)}\t${display_path(item.path)}\n")?
+        }
+    }
+}
+
+priv fn history_cli(args: HistoryArgs) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, InvalidArgument } {
+    let file = workspace_path()
+    if args.clear.on {
+        let _ = update_workspace(file, { mut state => state.history.clear() })?
+    } else if args.retain is .Some(count) {
+        let _ = update_workspace(file, { mut state => set_retention(mut state, count)? })?
+    } else {
+        let state = load_workspace(file)?
+        for entry in state.history {
+            let label = visit_label(entry.kind)
+            if matches_text(entry.path, args.query) || matches_text(label, args.query) {
+                std.sys.Stdio.write_out("$label\t${display_path(entry.path)}\n")?
+            }
+        }
+    }
+}
+
+priv fn transfer_cli(op: FileOperation, paths: Vec<str>, dest: str, overwrite: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, RenameNative } fails { std.sys.IoError, InvalidArgument } {
+    let plan = plan_transfers(op, paths, dest)?
+    validate_transfers(op, plan, overwrite)?
+    let failed = false
+    for i in 0..plan.len() {
+        let item = plan[i]
+        std.sys.Stdio.eprintln("[${i + 1}/${plan.len()}] ${file_operation_label(op)} ${display_path(item.source)}")
+        try {
+            let result = apply_transfer(op, item)?
+            std.sys.Stdio.write_out("$result\n")?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("bloodhound: ${display_path(path)}: ${std.sys.IoKind.message(kind)}")
+                failed = true
+            },
+        }
+    }
+    if failed { 1 } else { 0 }
+}
+
+priv layer ScanReporter(move errors: std.sync.Shared<std.sync.Atomic<u64>>): SearchSink needs { std.sys.Stdio } {
+    fn emit(_path: str) {}
+    fn report(path: str, detail: str) {
+        std.sync.Shared.with(errors) { count => let _ = count.fetch_add(1, .Relaxed) }
+        std.sys.Stdio.eprintln("bloodhound: ${display_path(path)}: $detail")
+    }
+}
+
+priv fn duplicates_cli(args: DuplicateScanArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let errors = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move errors)
+    let reporter = std.sync.Shared.share(errors)
+    let groups = provide { ScanReporter(move reporter) } { find_duplicates(args.root, args.hidden.on)? }
+    for group in groups {
+        std.sys.Stdio.write_out("${group.bytes} bytes\t${group.hash}\n")?
+        for path in group.paths { std.sys.Stdio.write_out("  ${display_path(path)}\n")? }
+    }
+    if (std.sync.Shared.with(errors) { count => count.load(.Relaxed) }) > 0 { 1 } else { 0 }
+}
+
+priv fn inspect_cli(args: InspectArgs) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = operation_path(args.path) ?? std.sys.Fs.resolve(args.path)?
+    let info = inspect_path(path)?
+    std.sys.Stdio.write_out("${display_path(path)}\n")?
+    for row in info.metadata { std.sys.Stdio.write_out("$row\n")? }
+    if args.hash.on {
+        let stat = std.sys.Fs.lstat(path)?
+        if !(stat.kind is .File) { fail std.sys.io(.Invalid, path) }
+        let digest = hash_file(path, stat.len, { => false })? ?? ""
+        std.sys.Stdio.write_out("BLAKE3: $digest\n")?
+    }
+    std.sys.Stdio.write_out("${info.notice}\n")?
+    for row in inspector_rows(info) { if !info.inspecting { std.sys.Stdio.write_out("$row\n")? } }
+}
+
+priv fn git_cli(args: GitArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(args.root)?
+    let listing = git_listing(git_executable(), root)
+    if !listing.notice.is_empty() { std.sys.Stdio.eprintln("bloodhound: ${listing.notice}"); return 1 }
+    let names = listing.by_name.keys_view().to_vec()
+    names.sort()
+    for name in names { std.sys.Stdio.write_out("${listing.by_name.lookup(name) ?? ""} ${display_path(name)}\n")? }
+    0
+}
+
+priv fn run_utility(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, RenameNative } {
+    try {
+        match command {
+            .Bookmark(args) => { bookmark_cli(args)?; 0 },
+            .History(args) => { history_cli(args)?; 0 },
+            .Copy(args) => transfer_cli(.Copy, args.sources, args.to, args.overwrite.on)?,
+            .Move(args) => transfer_cli(.Move, args.sources, args.to, args.overwrite.on)?,
+            .Rename(args) => transfer_cli(.Rename, [args.source.clone()], args.name, args.overwrite.on)?,
+            .Delete(args) => {
+                if !args.yes.on { fail InvalidArgument { message: "Pass --yes to confirm recoverable deletion" } }
+                transfer_cli(.Delete, args.paths, "", false)?
+            },
+            .Duplicate(args) => transfer_cli(.Duplicate, args.paths, "", false)?,
+            .Restore(args) => transfer_cli(.Restore, args.paths, "", false)?,
+            .Duplicates(args) => duplicates_cli(args)?,
+            .Inspect(args) => { inspect_cli(args)?; 0 },
+            .GitStatus(args) => git_cli(args)?,
+            _ => 2,
+        }
+    } catch {
+        InvalidArgument { message } => { std.sys.Stdio.eprintln("bloodhound: ${display_path(message)}"); 2 },
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodhound: ${display_path(path)}: ${std.sys.IoKind.message(kind)}"); 1 },
+    }
+}

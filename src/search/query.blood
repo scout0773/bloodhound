@@ -14,6 +14,7 @@ pub struct Query {
     kind: EntryFilter = .Both,
     extensions: Vec<str> = [],
     excluded_extensions: Vec<str> = [],
+    predicates: Vec<Predicate> = [],
 }
 
 pub fn Query.matches(q: Query, subject: str) -> bool {

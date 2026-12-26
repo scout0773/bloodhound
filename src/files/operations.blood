@@ -1,0 +1,248 @@
+namespace bloodhound
+
+priv shareable extern service RenameNative {
+    fn rename_new(@ptr source: [u8], @ptr target: [u8]) -> i32 fails { std.os.Errno } = "hound_rename_new";
+}
+
+@derive(Copy, Eq)
+priv enum FileOperation { Copy, Move, Rename, Duplicate, Delete, Restore }
+
+priv struct Transfer {
+    source: str,
+    before: std.sys.Stat,
+    target: str = "",
+    collision: Option<std.sys.Stat> = .None,
+}
+
+priv fn host_join(base: str, leaf: str) -> str { std.path.join_in(std.path.host_flavor(), base, leaf) }
+
+priv fn host_parent(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "." }
+
+priv fn file_operation_label(op: FileOperation) -> str {
+    match op { .Copy => "Copy", .Move => "Move", .Rename => "Rename", .Duplicate => "Duplicate", .Delete => "Delete", .Restore => "Restore" }
+}
+
+priv fn rename_new(source: str, target: str) needs { RenameNative } fails { std.sys.IoError } {
+    if source.contains("\x00") || target.contains("\x00") { fail std.sys.io(.Invalid, target) }
+    let from = std.bytes.of_str("$source\x00")
+    let to = std.bytes.of_str("$target\x00")
+    try {
+        let _ = RenameNative.rename_new(from, to)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, target) }
+}
+
+priv fn path_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .None } else { fail std.sys.io(kind, path) },
+    }
+}
+
+// Resolve the parent independently so the final name is never expanded through a link.
+priv fn operation_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let leaf = std.path.file_name_in(flavor, path) ?? ""
+    if !leaf_name(leaf) || path.contains("\x00") {
+        fail std.sys.io(.Invalid, path)
+    }
+    let parent = std.path.parent_in(flavor, path) ?? "."
+    let folder = std.sys.Fs.resolve(if parent.is_empty() { "." } else { parent })?
+    std.path.join_in(flavor, folder, leaf)
+}
+
+priv fn path_key(path: str) -> str {
+    if std.path.host_flavor() is .Windows { std.text.ascii_lower_str(path) } else { path.clone() }
+}
+
+priv fn within_path(parent: str, child: str) -> bool {
+    let base = path_key(parent)
+    let path = path_key(child)
+    let sep: str = if std.path.host_flavor() is .Windows { "\\" } else { "/" }
+    path == base || path.starts_with("$base$sep")
+}
+
+priv fn leaf_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\x00") { return false }
+    if !(std.path.host_flavor() is .Windows) { return true }
+    if name.contains("\\") || name.contains(":") || name.ends_with(".") || name.ends_with(" ") { return false }
+    let stem = std.text.ascii_lower_str(name[..(name.find(".") ?? name.len())].trim())
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$" { return false }
+    for suffix in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"] {
+        if stem == "com$suffix" || stem == "lpt$suffix" { return false }
+    }
+    true
+}
+
+priv fn duplicate_target(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = host_parent(source)
+    let leaf = std.path.file_name_in(std.path.host_flavor(), source) ?? ""
+    let ext = std.path.extension_in(std.path.host_flavor(), leaf) ?? ""
+    let suffix = if ext.is_empty() { "" } else { ".$ext" }
+    let stem = leaf[..leaf.len() - suffix.len()]
+    for i in 1..10001 {
+        let number = if i == 1 { "" } else { " $i" }
+        let candidate = host_join(folder, "$stem copy$number$suffix")
+        if path_stat(candidate)?.is_none() { return candidate }
+    }
+    fail std.sys.io(.Exists, source)
+}
+
+priv fn plan_transfers(op: FileOperation, paths: Vec<str>, destination: str) -> Vec<Transfer>
+    needs { std.sys.Fs } fails { std.sys.IoError, InvalidArgument } {
+    if paths.is_empty() { fail InvalidArgument { message: "Select at least one source" } }
+    if op is .Rename && (paths.len() != 1 || !leaf_name(destination)) {
+        fail InvalidArgument { message: "Rename takes one source and a new leaf name" }
+    }
+    if (op is .Copy | .Move) && destination.is_empty() { fail InvalidArgument { message: "Enter a destination" } }
+    let dest = if op is .Copy | .Move {
+        if path_stat(destination)? is .Some(meta) && meta.kind is .Dir { std.sys.Fs.resolve(destination)? }
+        else { operation_path(destination)? }
+    } else { "" }
+    let dest_dir = if op is .Copy | .Move { path_stat(dest)? is .Some(meta) && meta.kind is .Dir } else { false }
+    if (op is .Copy | .Move) && paths.len() > 1 && !dest_dir {
+        fail InvalidArgument { message: "Batch copy and move require an existing destination directory" }
+    }
+    let plan: Vec<Transfer> = []
+    for raw in paths {
+        let source = operation_path(raw)?
+        let before = std.sys.Fs.lstat(source)?
+        if !(before.kind is .File | .Dir) { fail std.sys.io(.Invalid, source) }
+        let leaf = std.path.file_name_in(std.path.host_flavor(), source) ?? ""
+        let target = match op {
+            .Copy | .Move => if dest_dir { host_join(dest, leaf) } else { dest.clone() },
+            .Rename => host_join(host_parent(source), destination),
+            .Duplicate => duplicate_target(source)?,
+            .Restore => restore_target(source)?,
+            .Delete => "",
+        }
+        if !target.is_empty() && within_path(source, target) { fail std.sys.io(.Invalid, target) }
+        if !target.is_empty() && before.kind is .Dir {
+            // Compare ancestor identities as well as names on case-insensitive volumes.
+            let folder = host_parent(target)
+            loop {
+                let ancestor = std.sys.Fs.lstat(folder)?
+                if same_identity(before, ancestor) {
+                    fail std.sys.io(.Invalid, target)
+                }
+                let .Ok(parent) = try std.path.parent_in(std.path.host_flavor(), folder) else { break }
+                if folder == parent { break }
+                folder = move parent
+            }
+        }
+        let collision: Option<std.sys.Stat> = if target.is_empty() { .None } else { path_stat(target)? }
+        for previous in plan {
+            if same_identity(previous.before, before) || within_path(previous.source, source) || within_path(source, previous.source) ||
+                (!target.is_empty() && path_key(target) == path_key(previous.target)) {
+                fail InvalidArgument { message: "Batch contains overlapping sources or destinations" }
+            }
+        }
+        plan.push(Transfer { source, before, target, collision })
+    }
+    for item in plan {
+        for other in plan {
+            if !item.target.is_empty() && (within_path(other.source, item.target) ||
+                (item.collision is .Some(existing) && same_identity(existing, other.before))) {
+                fail InvalidArgument { message: "A destination overlaps a source in this batch" }
+            }
+        }
+    }
+    plan
+}
+
+priv fn validate_transfers(op: FileOperation, plan: Vec<Transfer>, overwrite: bool) fails { std.sys.IoError } {
+    for item in plan {
+        if item.collision is .Some(existing) && (!overwrite || !(existing.kind is .File) ||
+            !(item.before.kind is .File) || op is .Restore || op is .Duplicate || same_identity(existing, item.before)) {
+            fail std.sys.io(.Exists, item.target)
+        }
+    }
+}
+
+priv fn same_identity(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    (a.inode != 0 || a.inode_hi != 0) && a.inode == b.inode && a.inode_hi == b.inode_hi && a.dev == b.dev
+}
+
+priv struct CopyDirectory { source: str, target: str }
+
+priv fn copy_directory(source: str, target: str) needs { std.sys.Fs, RenameNative } fails { std.sys.IoError } {
+    let parent = host_parent(target)
+    std.test.with_temp_dir_in(parent, "bloodhound-copy") { stage =>
+        let payload = host_join(stage, "data")
+        std.sys.Fs.create_dir(payload)?
+        let pending: Vec<CopyDirectory> = [CopyDirectory { source: source.clone(), target: payload.clone() }]
+        while (try pending.pop()) is .Ok(item) {
+            if !(std.sys.Fs.lstat(item.source)?.kind is .Dir) { fail std.sys.io(.Invalid, item.source) }
+            let listing = std.sys.Fs.list_lossless(item.source)?
+            if !listing.invalid.is_empty() { fail std.sys.io(.Invalid, item.source) }
+            for entry in listing.entries {
+                let from = host_join(item.source, entry.name)
+                let to = host_join(item.target, entry.name)
+                if entry.kind is .Dir {
+                    std.sys.Fs.create_dir(to)?
+                    pending.push(CopyDirectory { source: from, target: to })
+                } else if entry.kind is .File {
+                    let _ = std.sys.Fs.copy_file_with(from, to, .{ overwrite: .FailIfExists })?
+                } else { fail std.sys.io(.Invalid, from) }
+            }
+        }
+        rename_new(payload, target)?
+    }?
+}
+
+priv fn trash_entry(source: str) -> str needs { std.sys.Fs, RenameNative } fails { std.sys.IoError } {
+    let folder = host_parent(source)
+    let temp = std.test.TempDir.new_in(folder, "bloodhound-trash")?
+    try {
+        let payload = temp.join("data")?
+        let metadata = temp.join("name.json")?
+        let leaf = std.path.file_name_in(std.path.host_flavor(), source) ?? ""
+        std.sys.Fs.write_atomic(metadata, std.bytes.of_str(std.json.encode(leaf)))?
+        rename_new(source, payload)?
+    } catch {
+        e => {
+            temp.close_quiet()
+            fail e
+        },
+    }
+    host_join(std.test.TempDir.keep(move temp), "data")
+}
+
+priv fn restore_target(payload: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let container = host_parent(payload)
+    let flavor = std.path.host_flavor()
+    if (std.path.file_name_in(flavor, payload) ?? "") != "data" ||
+        !(std.path.file_name_in(flavor, container) ?? "").starts_with(".bloodhound-trash.blood-tmp-") {
+        fail std.sys.io(.Invalid, payload)
+    }
+    let meta = std.sys.Fs.read_regular_bounded_nofollow(host_join(container, "name.json"), 32768)?
+    let .Ok(text) = try meta.to_str() else { fail std.sys.io(.Invalid, payload) }
+    let .Ok(leaf) = try std.json.decode<str>(text) else { fail std.sys.io(.Invalid, payload) }
+    if !leaf_name(leaf) { fail std.sys.io(.Invalid, payload) }
+    host_join(host_parent(container), leaf)
+}
+
+priv fn apply_transfer(op: FileOperation, item: Transfer) -> str needs { std.sys.Fs, RenameNative } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(item.source)? != item.before { fail std.sys.io(.Invalid, item.source) }
+    if op is .Delete { return trash_entry(item.source)? }
+    if path_stat(item.target)? != item.collision { fail std.sys.io(.Exists, item.target) }
+    if op is .Copy | .Duplicate {
+        if item.before.kind is .Dir { copy_directory(item.source, item.target)? }
+        else {
+            let overwrite: std.sys.CopyOverwrite = if item.collision.is_some() { .Replace } else { .FailIfExists }
+            let _ = std.sys.Fs.copy_file_with(item.source, item.target, .{ overwrite })?
+        }
+    } else {
+        if item.collision.is_some() { std.sys.Fs.rename(item.source, item.target)? }
+        else { rename_new(item.source, item.target)? }
+        if op is .Restore {
+            let container = host_parent(item.source)
+            // The payload is already restored. Report a leftover container separately from a failed move.
+            try {
+                std.sys.Fs.remove(host_join(container, "name.json"))?
+                std.sys.Fs.remove(container)?
+            } catch {
+                std.sys.IoError { kind, .. } => return "${item.target} (restored; could not remove $container: ${std.sys.IoKind.message(kind)})",
+            }
+        }
+    }
+    item.target.clone()
+}

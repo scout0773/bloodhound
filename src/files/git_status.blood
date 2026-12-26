@@ -1,0 +1,79 @@
+namespace bloodhound
+
+priv struct GitListing {
+    repository: bool = false,
+    by_name: Map<str, str> = Map.new<str, str>(),
+    notice: str = "",
+}
+
+priv fn git_executable() -> str needs { std.sys.Env, std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let delimiter: str = if flavor is .Windows { ";" } else { ":" }
+    let name: str = if flavor is .Windows { "git.exe" } else { "git" }
+    for raw in (std.sys.Env.var("PATH") ?? "").split(delimiter) {
+        let dir = if flavor is .Windows && raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+            raw[1..raw.len() - 1].clone()
+        } else { raw.clone() }
+        if !std.path.is_abs_in(flavor, dir) { continue }
+        let program = std.path.join_in(flavor, dir, name)
+        if (try std.sys.Fs.stat(program)) is .Ok(meta) && meta.kind is .File &&
+            (flavor is .Windows || (meta.mode & 0o111) != 0) { return program }
+    }
+    ""
+}
+
+priv fn git_capture(program: str, root: str, args: Vec<str>) -> std.sys.BytesOutput
+    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = ["-C", root.clone(), "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]
+    for arg in args { command.args.push(arg.clone()) }
+    command.timeout_ns = 3_000_000_000
+    let environment: Vec<str> = ["GIT_TERMINAL_PROMPT=0"]
+    for (key, value) in std.sys.Env.vars() {
+        if !std.text.ascii_lower_str(key).starts_with("git_") { environment.push("$key=$value") }
+    }
+    command.env = .Some(move environment)
+    std.sys.run_bytes(command, 4 * 1024 * 1024)?
+}
+
+priv fn parse_git_status(data: [u8], prefix: str) -> GitListing {
+    let listing = GitListing { repository: true }
+    let start: u64 = 0
+    while start < data.len() {
+        let end = std.bytes.find_byte(data, start, data.len(), 0)
+        if end == data.len() { break }
+        let record = data[start..end]
+        start = end + 1
+        if record.len() < 4 || record[2] != ' ' { continue }
+        let .Ok(path) = try std.text.from_utf8_slice(record[3..]) else { continue }
+        if !path.starts_with(prefix) { continue }
+        let suffix = path[prefix.len()..]
+        let sep = suffix.find("/") ?? suffix.len()
+        let name = suffix[..sep]
+        if name.is_empty() { continue }
+        let .Ok(code) = try std.text.from_utf8_slice(record[..2]) else { continue }
+        let previous = listing.by_name.lookup(name) ?? ""
+        if previous.is_empty() || previous == code { listing.by_name.insert(name.clone(), code) }
+        else { listing.by_name.insert(name.clone(), "**") }
+    }
+    listing
+}
+
+priv fn git_listing(program: str, root: str) -> GitListing needs { std.sys.Process, std.sys.Env } {
+    if program.is_empty() { return GitListing { notice: "Git executable not found on PATH" } }
+    try {
+        git_listing_checked(program, root)?
+    } catch { std.sys.IoError { kind, .. } => GitListing { notice: std.sys.IoKind.message(kind) } }
+}
+
+priv fn git_listing_checked(program: str, root: str) -> GitListing needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let prefix = git_capture(program, root, ["rev-parse", "--show-prefix"])?
+    if !(prefix.status == std.sys.Exit.Code { code: 0 }) || prefix.truncated { return GitListing { notice: "No accessible Git working tree" } }
+    let .Ok(text) = try std.text.from_utf8_slice(prefix.stdout) else { return GitListing { notice: "Git directory prefix is not UTF-8" } }
+    let end = if text.ends_with("\r\n") { text.len() - 2 } else if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    let status = git_capture(program, root, ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=dirty", "--no-renames", "--", "."])?
+    if !(status.status == std.sys.Exit.Code { code: 0 }) || status.truncated {
+        return GitListing { repository: true, notice: "Git status failed or reached the output limit" }
+    }
+    parse_git_status(status.stdout, text[..end])
+}

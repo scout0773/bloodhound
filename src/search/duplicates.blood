@@ -1,0 +1,81 @@
+namespace bloodhound
+
+priv struct DuplicateGroup { bytes: u64, hash: str, paths: Vec<str> }
+
+priv fn hash_file(path: str, expected: u64, cancelled: || -> bool) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    if !(before.kind is .File) || before.len != expected { fail std.sys.io(.Invalid, path) }
+    let hasher = std.hash.Blake3.new()
+    let data = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    let offset: u64 = 0
+    while offset < expected {
+        if cancelled() { return .None }
+        data.clear()
+        let size = std.sys.Fs.read_at(fd, offset, std.num.min(READ_CHUNK, expected - offset), mut data)?
+        if size == 0 { fail std.sys.io(.UnexpectedEof, path) }
+        hasher.update(data.view_of())
+        offset += size
+    }
+    if std.sys.Fs.stat_fd(fd)? != before || std.sys.Fs.lstat(path)? != before { fail std.sys.io(.Invalid, path) }
+    let digest = hasher.finish()
+    let hex = ""
+    std.enc.push_hex(mut hex, digest[..], 32)
+    .Some(hex)
+}
+
+priv layer SizeSink(move paths: std.sync.Shared<std.sync.Mutex<Map<u64, Vec<str>>>>): SearchSink needs { std.sys.Fs, SearchSink } {
+    fn emit(path: str) {
+        try {
+            let meta = std.sys.Fs.lstat(path)?
+            if meta.kind is .File {
+                std.sync.Shared.with_mutex(paths) { mut groups =>
+                    let group = groups.remove(meta.len).unwrap_or([])
+                    group.push(path.clone())
+                    groups.insert(meta.len, move group)
+                }
+            }
+        } catch { std.sys.IoError { kind, .. } => SearchSink.report(path, std.sys.IoKind.message(kind)) }
+    }
+    fn report(path: str, detail: str) { SearchSink.report(path, detail) }
+    fn cancelled() -> bool { SearchSink.cancelled() }
+}
+
+priv fn find_duplicates(root: str, hidden: bool) -> Vec<DuplicateGroup>
+    needs { std.sys.Fs, SearchSink } fails { std.sys.IoError } {
+    let sizes = std.sync.Shared.new_mutex(Map.new<u64, Vec<str>>())
+    defer std.sync.Shared.release_mutex(move sizes)
+    let sink_sizes = std.sync.Shared.share(sizes)
+    provide { SizeSink(move sink_sizes) } {
+        let _ = search(root, .{ text: "", kind: .Files }, .{ hidden, excluded_dirs: [".git"] })?
+    }
+    let groups = std.sync.Shared.with_mutex(sizes) { mut sizes => std.mem.take(mut sizes) }
+    let results: Vec<DuplicateGroup> = []
+    for bytes in groups.keys_view() {
+        if SearchSink.cancelled() { break }
+        let .Some(paths) = groups.get_view(bytes) else { continue }
+        if paths.len() < 2 { continue }
+        let hashes = Map.new<str, Vec<str>>()
+        for path in paths.view_of() {
+            if SearchSink.cancelled() { break }
+            try {
+                if hash_file(path, bytes, { => SearchSink.cancelled() })? is .Some(hash) {
+                    let group = hashes.remove(hash).unwrap_or([])
+                    group.push(path.clone())
+                    hashes.insert(move hash, move group)
+                }
+            } catch { std.sys.IoError { kind, .. } => SearchSink.report(path, std.sys.IoKind.message(kind)) }
+        }
+        for hash in hashes.keys_view() {
+            let .Some(paths) = hashes.get_view(hash) else { continue }
+            if paths.len() < 2 { continue }
+            let sorted = paths.view_of().to_vec()
+            sorted.sort()
+            results.push(DuplicateGroup { bytes, hash: hash.clone(), paths: sorted })
+        }
+    }
+    results.sort_by { a, b => if a.bytes == b.bytes { a.paths[0].cmp(b.paths[0]) } else { b.bytes.cmp(a.bytes) } }
+    results
+}

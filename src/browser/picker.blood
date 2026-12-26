@@ -5,11 +5,18 @@ priv struct PickerRequest {
     root: str,
     term: str,
     hidden: bool,
+    mode: FinderMode,
 }
+
+@derive(Copy, Eq)
+priv enum FinderMode { Names, Content, Duplicates }
 
 priv enum PickerUpdate {
     Done { id: u64, paths: Vec<str>, stats: SearchStats },
     Failed { id: u64, reason: str },
+    Duplicates { id: u64, paths: Vec<str>, labels: Vec<str>, groups: u64, errors: u64 },
+    OperationProgress(str),
+    OperationDone(OperationResult),
 }
 
 priv struct Picker {
@@ -21,10 +28,12 @@ priv struct Picker {
     selected: u64 = 0,
     searching: bool = false,
     notice: str = "",
+    mode: FinderMode = .Names,
+    labels: Vec<str> = [],
 }
 
 pub fn Picker.focus(mut p: Picker, root: str, hidden: bool) -> Option<PickerRequest> {
-    if p.term.trim().is_empty() {
+    if !(p.mode is .Duplicates) && p.term.trim().is_empty() {
         p.notice = "Enter at least one character"
         return .None
     }
@@ -32,13 +41,17 @@ pub fn Picker.focus(mut p: Picker, root: str, hidden: bool) -> Option<PickerRequ
     p.editing = false
     p.searching = true
     p.results.clear()
+    p.labels.clear()
     p.selected = 0
     p.notice = "Searching…"
-    .Some(PickerRequest { id: p.id, root: root.clone(), term: p.term.clone(), hidden })
+    .Some(PickerRequest { id: p.id, root: root.clone(), term: p.term.clone(), hidden, mode: p.mode })
 }
 
 pub fn Picker.leave(mut p: Picker) {
-    p = Picker { id: p.id + 1 }
+    p.active = false
+    p.editing = false
+    p.searching = false
+    p.id += 1
 }
 
 pub fn Picker.update(mut p: Picker, move update: PickerUpdate) -> tui.Action {
@@ -49,8 +62,8 @@ pub fn Picker.update(mut p: Picker, move update: PickerUpdate) -> tui.Action {
             p.results = move paths
             p.searching = false
             let capped: str = if stats.matches > PICKER_LIMIT { " (best $PICKER_LIMIT shown)" } else { "" }
-            let skipped = stats.unreadable_dirs + stats.unrepresentable_names
-            let partial: str = if skipped > 0 { " · $skipped unreadable directories or names" } else { "" }
+            let skipped = stats.unreadable_dirs + stats.unrepresentable_names + stats.unreadable_files
+            let partial: str = if skipped > 0 { " · $skipped skipped entries" } else { "" }
             p.notice = "${stats.matches} matches | ${stats.files_examined} files examined$capped$partial"
         },
         .Failed { id, reason } => {
@@ -58,6 +71,14 @@ pub fn Picker.update(mut p: Picker, move update: PickerUpdate) -> tui.Action {
             p.searching = false
             p.notice = "Search failed: $reason"
         },
+        .Duplicates { id, paths, labels, groups, errors } => {
+            if id != p.id { return .None }
+            p.results = move paths
+            p.labels = move labels
+            p.searching = false
+            p.notice = "$groups duplicate groups · $errors skipped entries"
+        },
+        _ => return .None,
     }
     .Redraw
 }
@@ -87,6 +108,58 @@ priv fn picker_generation(generation: std.sync.Shared<std.sync.Atomic<u64>>) -> 
     std.sync.Shared.with(generation) { value => value.load(.Acquire) }
 }
 
+priv layer DuplicatePickerSink(move generation: std.sync.Shared<std.sync.Atomic<u64>>, move id: u64,
+    move errors: std.sync.Shared<std.sync.Atomic<u64>>): SearchSink {
+    fn emit(_path: str) {}
+    fn report(_path: str, _detail: str) { std.sync.Shared.with(errors) { value => let _ = value.fetch_add(1, .Relaxed) } }
+    fn cancelled() -> bool { picker_generation(generation) != id }
+}
+
+priv fn duplicate_update(request: PickerRequest, generation: std.sync.Shared<std.sync.Atomic<u64>>) -> PickerUpdate
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let errors = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move errors)
+    let worker_errors = std.sync.Shared.share(errors)
+    let worker_generation = std.sync.Shared.share(generation)
+    let groups = provide { DuplicatePickerSink(move worker_generation, request.id, move worker_errors) } {
+        find_duplicates(request.root, request.hidden)?
+    }
+    let paths: Vec<str> = []
+    let labels: Vec<str> = []
+    for i in 0..groups.len() {
+        for path in groups[i].paths {
+            paths.push(path.clone())
+            labels.push("#${i + 1} · ${groups[i].bytes} B")
+        }
+    }
+    .Duplicates { id: request.id, paths, labels, groups: groups.len(), errors: std.sync.Shared.with(errors) { value => value.load(.Relaxed) } }
+}
+
+priv fn name_update(request: PickerRequest, generation: std.sync.Shared<std.sync.Atomic<u64>>) -> PickerUpdate
+    needs { std.sys.Fs } fails { std.sys.IoError, InvalidArgument } {
+    let advanced = request.mode is .Names && has_query_operators(request.term)
+    let filtered = advanced || request.mode is .Content
+    let predicates: Vec<Predicate> = if advanced { parse_advanced(request.term)? }
+        else if request.mode is .Content { [.Content(request.term.clone())] } else { [] }
+    let text = if filtered { "" } else { request.term.clone() }
+    let options = SearchOptions { hidden: request.hidden, excluded_dirs: [".git"] }
+    let paths = std.sync.Shared.new_mutex(RankedFiles {
+        heap: std.BinaryHeap.with_capacity<RankedFile>(PICKER_LIMIT),
+        flavor: std.path.host_flavor(),
+        term: std.text.ascii_lower_str(text),
+        root: request.root.clone(),
+    })
+    let query = Query { text, kind: .Files, predicates }
+    defer std.sync.Shared.release_mutex(move paths)
+    let worker_paths = std.sync.Shared.share(paths)
+    let worker_generation = std.sync.Shared.share(generation)
+    let stats = provide { PickerSink(move worker_paths, move worker_generation, request.id) } {
+        search(request.root, query, options)?
+    }
+    let found = std.sync.Shared.with_mutex(paths) { mut values => ranked_paths(mut values) }
+    .Done { id: request.id, paths: found, stats }
+}
+
 priv fn picker_worker(requests: std.sync.Channel<PickerRequest>, outbox: std.sync.Channel<PickerUpdate>,
     generation: std.sync.Shared<std.sync.Atomic<u64>>, waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys } {
     let sink = outbox.sink()
@@ -95,25 +168,12 @@ priv fn picker_worker(requests: std.sync.Channel<PickerRequest>, outbox: std.syn
         let .Ok(request) = try requests.recv() else { break }
         let id = request.id
         if id != picker_generation(generation) { continue }
-        let options = SearchOptions { hidden: request.hidden, excluded_dirs: [".git"] }
-        let paths = std.sync.Shared.new_mutex(RankedFiles {
-            heap: std.BinaryHeap.with_capacity<RankedFile>(PICKER_LIMIT),
-            flavor: std.path.host_flavor(),
-            term: std.text.ascii_lower_str(request.term),
-            root: request.root.clone(),
-        })
-        let query = Query { text: request.term, kind: .Files }
-        defer std.sync.Shared.release_mutex(move paths)
         let update: PickerUpdate = try {
-            let worker_paths = std.sync.Shared.share(paths)
-            let worker_generation = std.sync.Shared.share(generation)
-            let stats = provide { PickerSink(move worker_paths, move worker_generation, id) } {
-                search(request.root, query, options)?
-            }
-            let found = std.sync.Shared.with_mutex(paths) { mut values => ranked_paths(mut values) }
-            .Done { id, paths: found, stats }
+            if request.mode is .Duplicates { duplicate_update(request, generation)? }
+            else { name_update(request, generation)? }
         } catch {
             std.sys.IoError { kind, .. } => .Failed { id, reason: std.sys.IoKind.message(kind) },
+            InvalidArgument { message } => .Failed { id, reason: message },
         }
         if id == picker_generation(generation) && !send_update(sink, waker, move update) { break }
     }

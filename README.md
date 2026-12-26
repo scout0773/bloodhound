@@ -2,7 +2,7 @@
 
 **Find the file, see what it is, and get back to work.** Bloodhound is a local-first terminal file explorer and search tool written in [Blood](https://blood-lang.org/) for Windows, macOS, and Linux.
 
-Use `browse` to navigate a project, rank filename matches, preview source or logs, and open a file or hand its path to PowerShell. Use `search` for scripts and pipelines. Both commands scan on demand without a persistent index or network service. Bloodhound reads file contents only when you explicitly request a preview.
+Use `browse` to work across folders, jump to bookmarks, inspect files, search a tree, and organize files in batches. Press `:` for the command palette. Use `search`, `inspect`, `duplicates`, or the file-operation commands directly from scripts. Scans run locally on demand without a persistent index. Content search, previews, and hashing read file bytes when requested.
 
 ## Get Bloodhound
 
@@ -25,7 +25,7 @@ Run the installer, then open a **new terminal**:
 hound                              # Browse the current folder
 hound browse 'C:\Work'             # Browse a specific folder
 hound browse --find README .       # Jump straight to recursive find
-hound search --files -e txt notes  # Search from a script or pipeline
+hound search --content 'release notes' .
 hound --help
 ```
 
@@ -73,6 +73,7 @@ blood build -o build/hound
 ```powershell
 hound browse 'C:\Work'
 hound browse --find README .
+hound browse --tab src --tab packaging --palette .
 ```
 
 The browser starts in the current directory if you omit the path. Folders appear first, and filtering searches the current directory's names as you type. The starting directory is not a sandbox; you can navigate to its parent.
@@ -84,8 +85,15 @@ The browser starts in the current directory if you omit the path. Folders appear
 | `Enter` | Enter a directory or show the selected file's actions |
 | `←`, `Backspace`, or `h` | Go to the parent directory |
 | `/` | Filter names; `Enter` applies, `Esc` clears |
-| `f` | Find files recursively under the current folder; type a name and press `Enter` |
-| `v` | Preview the selected file without opening another application |
+| `f` / `Shift+F` | Find by filename or query operators / search inside files |
+| `v` / `i` | Inspect the selection / switch between preview and metadata in the inspector |
+| `:` / `Ctrl+P` | Open the searchable command palette |
+| `t` / `w` | Open / close a tab |
+| `Tab` / `Shift+Tab` | Next / previous tab |
+| `[` / `]` | Back / forward in the current tab |
+| `b` / `Shift+B` / `1`–`9` | List bookmarks / save a bookmark / jump to an assigned bookmark |
+| `Shift+H` | Search recent directories, viewed files, and opened files |
+| `Space` | Mark or unmark items for a batch operation |
 | `p` | Pick the selected file or directory |
 | `.` / `r` | Toggle hidden entries / refresh the listing |
 | `?` | Show the keyboard guide |
@@ -93,13 +101,21 @@ The browser starts in the current directory if you omit the path. Folders appear
 
 Picking prints the absolute path after the browser restores the terminal. For shell workflows, `--pick-to FILE` writes the selection to a new UTF-8 file instead; it refuses to overwrite an existing file. Quitting without a selection creates no file. `browse` needs interactive stdin and stdout; keep it out of pipelines and use `search` for piped results.
 
-**File actions:** press `Enter` on a file for **Open with…** (`o`), **Reveal in folder** (`g`), **Pick path** (`p`), or **Preview text** (`v`). Open with starts with apps Windows recommends for the extension. Type an app or executable name to fuzzy-search those apps, Windows App Paths registrations, and `.exe` files in local, absolute `PATH` directories. For example, `Z` or `Zd` can find `Zed.exe` even for a file type Zed hasn't registered. `[program]` results may not support the file type. The selected executable's absolute path appears below the list when available. Use arrows to select, `Enter` to open, or `Esc` to go back. Bloodhound leaves default associations alone. The chosen app may open its own window. Native executable and shell-link files cannot be opened as documents.
+**File actions:** press `Enter` on a file for **Open with…** (`o`), **Reveal in folder** (`g`), **Pick path** (`p`), or **Inspect / preview** (`v`). Press `:` from the action menu or search results to run another action on that file. Open with starts with apps Windows recommends for the extension. Type an app or executable name to fuzzy-search those apps, Windows App Paths registrations, and `.exe` files in local, absolute `PATH` directories. For example, `Z` or `Zd` can find `Zed.exe` even for a file type Zed hasn't registered. `[program]` results may not support the file type. The selected executable's absolute path appears below the list when available. Use arrows to select, `Enter` to open, or `Esc` to go back. Bloodhound leaves default associations alone. Native executable and shell-link files cannot be opened as documents.
 
 On macOS, Open with offers the default macOS app through `/usr/bin/open`. On Linux, it offers the default desktop app when `xdg-open` is installed. On both, typing searches executable programs in absolute `PATH` directories. The default desktop option requires a graphical session; browsing, previewing, and search also work in an ordinary terminal without one.
 
-**Recursive find:** `f` searches below the current folder using ASCII-insensitive substring matching. Start directly in this view with `browse --find QUERY [ROOT]`. Exact filenames come first, then exact stems, prefixes, and other substring matches. Shallower files win ties within each group, followed by name and path. A background worker scans the tree and keeps the best 200 results in memory, so a strong match near the end of the scan can still rank first. Use `/` to edit the query, `g` to reveal a file, and `Esc` to return to browsing and cancel the scan. Cancellation may wait for the current filesystem call. `.git` directories are always pruned in this view.
+**Recursive find:** `f` searches below the current folder. Plain queries match filename substrings, ignoring ASCII case, and rank exact names before stems, prefixes, and other matches. Enter operators like `ext:txt size:>=1KiB content:"release notes"` to combine filters. Use `Shift+F` for a literal content phrase. The background finder retains up to 200 matches. Use `/` to edit, `g` to reveal a file, and `Esc` to return to browsing and cancel the scan. `.git` directories are pruned for recursive browser scans. **Find duplicate files by hash** in the palette groups candidates by size, then reads matching-size files to compute BLAKE3 digests. Results show the group and size; the scan does not remove anything.
 
-**Preview:** `v` shows file size, UTC modification time, and up to the first 32 KiB (plus up to three bytes to finish a UTF-8 character) or 240 lines. Long lines are clipped and terminal control characters are escaped before display. Binary and non-UTF-8 files show a message. Use arrows, `j`/`k`, or page keys to scroll, `Enter` for file actions, and `Esc` to go back. Preview is read-only and does not follow a link at the selected file.
+**Inspector:** `v` opens the inspector and `i` switches between preview and metadata. File metadata includes type, extension, size, UTC modification time, link count where available, and POSIX mode. A directory shows its direct entry count. Text preview displays up to 32 KiB or 240 lines and escapes terminal control characters; binary or non-UTF-8 files get a hex preview of the first 256 bytes. Use `hound inspect --hash PATH` to compute a regular file's BLAKE3 digest.
+
+**Tabs and history:** each tab keeps its own directory, selection, scroll position, filter, recursive query, and back/forward history. Tabs last for the session. Bookmarks and recent history are shared across sessions and the CLI. To bookmark an entry, press `Shift+B`, supply a name, and optionally choose favorite status and a digit. A blank name bookmarks the current directory under its folder name. Use the palette to list favorites, remove a bookmark, search or clear history, or set retention (default 200, maximum 1000, `0` disables recording). State lives in `%LOCALAPPDATA%\bloodhound\workspace.json` on Windows and `$XDG_STATE_HOME/bloodhound/workspace.json` or `~/.local/state/bloodhound/workspace.json` elsewhere. Set `BLOODHOUND_STATE_DIR` to an absolute directory to override the location.
+
+**File operations:** mark entries with `Space`, then choose Copy, Move, Duplicate, or Delete in the palette. Rename applies to the highlighted entry. Browser destination paths are relative to the current directory unless absolute. An existing directory receives each source under its original name. Bloodhound reports progress per item; type `YES` to replace an existing regular file or delete. Existing directories and links are never overwritten. Moves use a filesystem rename and require source and destination on the same volume. Directory copies decline trees containing links, special entries, or non-UTF-8 names. A batch can partially succeed; the results list identifies each failure.
+
+**Recovery:** Delete moves each item to a reserved `.bloodhound-trash.blood-tmp-*` directory beside its original location. Use **Restore deleted items in this directory** from the original parent, or pass the `data` path printed by `hound delete --yes` to `hound restore`. Restore refuses to replace a newly created item at the original path. These recovery folders use disk space until restored or removed manually; there is no automatic expiry.
+
+**Git:** when Git is on `PATH`, the browser shows porcelain status badges for changed entries in the current working tree. The first position is the index status and the second is the working-tree status; `??` means untracked and `**` means mixed statuses beneath a directory. Clean items have no badge. Refresh with `r`, toggle badges in the palette, or run `hound git-status [DIR]` for the directory summary.
 
 For example, to pick a directory and change to it in the current PowerShell session:
 
@@ -127,6 +143,19 @@ hound search [OPTIONS] QUERY [ROOT]
 
 `ROOT` defaults to the current directory. The default query is a literal substring of a filename or directory name, ignoring ASCII case. `--full-path` searches the absolute path instead and accepts `/` or `\` in the query on Windows. Non-ASCII characters are matched literally. `--fuzzy` matches characters in order with gaps; it doesn't score or rank results.
 
+Use `--advanced` to combine operators with AND. Put double quotes around a value containing spaces and pass the entire expression as one shell argument. Bare words in an advanced query match the filename. `--exact`, `--fuzzy`, and `--case-sensitive` affect the named filename and path terms; only `--case-sensitive` changes content matching.
+
+| Operator | Example | Meaning |
+| --- | --- | --- |
+| `name:` | `name:"meeting notes"` | Match a filename or directory name |
+| `path:` | `path:reports/2026` | Match the absolute path |
+| `ext:` | `ext:md` | Match a file extension, ignoring ASCII case |
+| `size:` | `size:>=64KiB` | Compare the file size in bytes, KiB, MiB, or GiB |
+| `modified:` | `modified:>=2026-01-01` | Compare the UTC modification date (`YYYY-MM-DD`) |
+| `content:` | `content:"release notes"` | Find a literal byte phrase in a file, folding ASCII case by default |
+
+Size and date accept `=`, `<`, `<=`, `>`, and `>=`. Omitting the comparison means equality. `hound search --content QUERY [ROOT]` searches the same literal phrase without operator parsing. Content search reads the entire regular file in chunks and skips files containing a NUL byte. It does not extract text from PDF, Office, archive, or UTF-16 files.
+
 ```powershell
 # Names containing "report" under a specified root
 hound search report 'C:\Work'
@@ -136,6 +165,9 @@ hound search --exact --case-sensitive README.md .
 
 # Files beneath paths containing "src/", with either extension
 hound search -p --files -e blood -e md 'src/' 'C:\Work'
+
+hound search --advanced 'ext:md modified:>=2026-01-01 content:"release notes"' .
+hound search --content 'release notes' .
 
 # Prune directories by name, skip logs, and stop after 20 matches
 hound search --exclude-dir node_modules --exclude-dir build `
@@ -149,19 +181,44 @@ hound search --exclude-dir node_modules --exclude-dir build `
 - Stdout contains one absolute path per line. Stderr contains elapsed search time, counts, and diagnostics. Examined counts include entries encountered before filtering; they don't include descendants of pruned directories. Scans that hit permission or listing errors continue where possible and report incomplete results.
 - Exit codes: `0` for a successful search (including no matches) or help/version; `1` for a filesystem/output error or incomplete search; `2` for invalid arguments.
 
+## Other command-line actions
+
+```text
+hound bookmark --add Docs --path ./docs --favorite --key 1
+hound bookmark --favorites
+hound bookmark --remove Docs
+hound history Opened
+hound history --retain 100
+hound history --clear
+
+hound copy --to ./archive a.txt b.txt
+hound move --to ./archive notes.txt
+hound rename draft.txt final.txt
+hound duplicate final.txt
+hound delete --yes final.txt
+hound restore PATH_PRINTED_BY_DELETE
+
+hound inspect --hash final.txt
+hound duplicates .
+hound git-status .
+```
+
+For `copy`, `move`, and `rename`, pass `--overwrite` to authorize replacing regular-file collisions. Copy and move take one or more source paths; a batch requires an existing destination directory. Progress goes to stderr; successful paths go to stdout. Duplicate scanning lists each group under its size and BLAKE3 digest.
+
 ## Architecture and development
 
 | Path | Responsibility |
 | --- | --- |
 | [`src/main.blood`](src/main.blood) | Entry point and host service wiring |
 | [`src/cli/`](src/cli/) | Typed argument parsing, search output, and CLI tests |
-| [`src/browser/`](src/browser/) | Directory navigation, terminal UI, bounded result ranking, file preview, and browser tests |
-| [`src/search/`](src/search/) | Query matching, entry filters, filesystem traversal, and matching tests |
-| [`src/platform/`](src/platform/) | Desktop openers and executable discovery |
+| [`src/browser/`](src/browser/) | Tabs, palette, persistent workspace, terminal UI, and inspector |
+| [`src/search/`](src/search/) | Filesystem traversal, query operators, content scanning, and duplicate groups |
+| [`src/files/`](src/files/) | File-operation planning and execution, recoverable deletion, and Git status |
+| [`src/platform/`](src/platform/) | Desktop openers, executable discovery, and native no-replace rename |
 | [`src/benchmark/`](src/benchmark/) | Reproducible filesystem search benchmark |
 | [`packaging/`](packaging/) | Desktop release packaging and Windows installer |
 
-The recursive picker runs on one scoped worker and ignores superseded results. The app picker queries Windows Shell associations on demand and invokes the exact registered handler the user selects. The browser keeps its state and remains in the terminal.
+The recursive picker and file-operation queue run on scoped workers. The picker ignores superseded results, and operations report per-item progress back to the terminal. Bookmarks and history are updated under a file lock and saved with an atomic replace.
 
 The search engine walks through `std.sys.Fs` and streams matches and diagnostics. It uses a directory worklist instead of recursive calls; its memory depends on pending directories and the current listing rather than the number of matches. A single very wide directory still requires a full listing. Browsing and search are not snapshots: concurrent changes can affect what they see.
 
@@ -197,7 +254,7 @@ Peak benchmark-process RSS was 5.29 MiB. These are warm, synthetic filesystem me
 
 ## Roadmap
 
-Next: measure ranked picking on representative Windows projects and improve navigation across large workspaces. Later milestones cover metadata, persistent incremental indexing and live updates, then full-text, developer, and document search.
+Future work includes incremental indexing, live filesystem updates, richer content snippets, and document-format search.
 
 ## License
 

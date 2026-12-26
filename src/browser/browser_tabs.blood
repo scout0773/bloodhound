@@ -1,0 +1,44 @@
+namespace bloodhound
+
+priv struct BrowserTab { browser: Browser, picker: Picker = Picker {}, first: u64 = 0, stale: bool = false }
+
+priv fn open_tab(mut screen: BrowseScreen, path: str) needs { std.sys.Fs } {
+    if screen.tabs.len() >= 32 { screen.browser.status = "Up to 32 tabs are supported"; return }
+    try {
+        let browser = Browser.open(path, screen.browser.hidden)?
+        screen.tabs.push(.Some(BrowserTab { browser }))
+        switch_tab(mut screen, screen.tabs.len() - 1)
+    } catch { std.sys.IoError { kind, .. } => screen.browser.status = std.sys.IoKind.message(kind) }
+}
+
+priv fn switch_tab(mut screen: BrowseScreen, index: u64) needs { std.sys.Fs } {
+    if index == screen.tab || index >= screen.tabs.len() { return }
+    let .Some(next) = std.mem.take(mut screen.tabs[index]) else { return }
+    let generation = screen.picker.id + 1
+    let browser = std.mem.replace(mut screen.browser, move next.browser)
+    let picker = std.mem.replace(mut screen.picker, move next.picker)
+    screen.tabs[screen.tab] = .Some(BrowserTab { browser, picker, first: screen.first })
+    screen.first = next.first
+    screen.tab = index
+    if next.stale { Browser.refresh(mut screen.browser) }
+    screen.picker.id = generation
+    if screen.picker.active && screen.picker.searching {
+        screen.request = Picker.focus(mut screen.picker, screen.browser.directory.path, screen.browser.hidden)
+    }
+}
+
+priv fn close_tab(mut screen: BrowseScreen) needs { std.sys.Fs } {
+    let count = screen.tabs.len()
+    if count == 1 { screen.browser.status = "This is the last tab"; return }
+    let removed = screen.tab
+    switch_tab(mut screen, if removed + 1 < count { removed + 1 } else { removed - 1 })
+    for i in removed..count - 1 { screen.tabs[i] = std.mem.take(mut screen.tabs[i + 1]) }
+    if (try screen.tabs.pop()).is_err() { return }
+    if screen.tab > removed { screen.tab -= 1 }
+}
+
+priv fn cycle_tab(mut screen: BrowseScreen, backwards: bool) needs { std.sys.Fs } {
+    let count = screen.tabs.len()
+    let step = if backwards { count - 1 } else { 1 }
+    switch_tab(mut screen, (screen.tab + step) % count)
+}

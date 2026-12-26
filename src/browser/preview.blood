@@ -10,6 +10,9 @@ priv struct Preview {
     notice: str = "",
     lines: Vec<str> = [],
     first: u64 = 0,
+    metadata: Vec<str> = [],
+    inspecting: bool = false,
+    hex: Vec<str> = [],
 }
 
 priv fn read_preview(path: str) -> Preview needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -21,7 +24,66 @@ priv fn read_preview(path: str) -> Preview needs { std.sys.Fs } fails { std.sys.
     let _ = std.sys.Fs.read_at(fd, 0, PREVIEW_BYTES + 4, mut data)?
     let preview = decode_preview(path, data.view_of())
     preview.detail = "${stat.len} bytes  |  Updated ${std.time.format_rfc3339(stat.modified)}"
+    preview.metadata = inspect_metadata(path, stat)
+    if preview.lines.is_empty() && data.len() > 0 {
+        preview.hex = hex_rows(data.view_of())
+        preview.notice = "Hex preview: first ${std.num.min(stat.len, 256)} bytes"
+    }
     preview
+}
+priv fn inspect_metadata(path: str, stat: std.sys.Stat) -> Vec<str> {
+    let flavor = std.path.host_flavor()
+    let extension = std.path.extension_in(flavor, path) ?? "(none)"
+    let mode = std.bytes.Bytes.new()
+    for shift in [9u16, 6u16, 3u16, 0u16] { mode.push_byte('0' + ((stat.mode >> shift) & 7).to_u8()) }
+    let kind = if stat.kind is .Dir { "Directory" } else if stat.kind is .File { "Regular file" }
+        else if stat.kind is .Symlink { "Symbolic link" } else { "Special entry" }
+    let lines = ["Type: $kind", "Modified (UTC): ${std.time.format_rfc3339(stat.modified)}"]
+    if stat.kind is .File {
+        lines.push("Size: ${stat.len} bytes")
+        lines.push("Extension: ${display_path(extension)}")
+    }
+    if flavor is .Posix { lines.push("Mode: ${mode.to_str() ?? ""}") }
+    if stat.nlink > 0 { lines.push("Hard links: ${stat.nlink}") }
+    lines
+}
+
+priv fn hex_rows(bytes: [u8]) -> Vec<str> {
+    let lines: Vec<str> = []
+    let limit = std.num.min(bytes.len(), 256)
+    let offset: u64 = 0
+    while offset < limit {
+        let line = std.bytes.Bytes.new()
+        line.push_hex(offset, 4, .Lower)
+        line.push_str("  ")
+        let end = std.num.min(limit, offset + 8)
+        for i in offset..end {
+            line.push_hex(bytes[i].to_u64(), 2, .Lower)
+            line.push_byte(' ')
+        }
+        lines.push(line.to_str() ?? "")
+        offset = end
+    }
+    lines
+}
+
+priv fn inspect_path(path: str) -> Preview needs { std.sys.Fs } fails { std.sys.IoError } {
+    let meta = std.sys.Fs.lstat(path)?
+    if meta.kind is .File { return read_preview(path)? }
+    let metadata = inspect_metadata(path, meta)
+    if meta.kind is .Dir {
+        let listing = std.sys.Fs.list_lossless(path)?
+        metadata.push("Direct entries: ${listing.entries.len() + listing.invalid.len()}")
+    } else if meta.kind is .Symlink {
+        metadata.push("Link target: ${display_path(std.sys.Fs.read_link(path)?)}")
+    }
+    Preview { path: path.clone(), metadata, inspecting: true, notice: "Filesystem metadata" }
+}
+
+priv fn inspector_rows(preview: Preview) -> [str] from preview {
+    if preview.inspecting { preview.metadata.view_of() }
+    else if preview.lines.is_empty() { preview.hex.view_of() }
+    else { preview.lines.view_of() }
 }
 
 priv fn decode_preview(path: str, data: [u8]) -> Preview {
@@ -65,10 +127,4 @@ priv fn decode_preview(path: str, data: [u8]) -> Preview {
     preview.notice = if clipped { "Preview clipped (32 KiB or 240 lines)" }
         else if shortened { "UTF-8 preview | Long lines clipped" } else { "UTF-8 preview" }
     preview
-}
-
-priv fn show_preview(path: str) -> Preview needs { std.sys.Fs } {
-    try { read_preview(path)? } catch {
-        std.sys.IoError { kind, .. } => Preview { path: path.clone(), notice: std.sys.IoKind.message(kind) },
-    }
 }

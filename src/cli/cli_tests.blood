@@ -5,7 +5,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     match move command {
         .None => 0,
         .Some(.Search(options)) => run_search_command(options),
-        .Some(.Browse(_)) => 1,
+        .Some(_) => 1,
     }
 }
 
@@ -170,7 +170,7 @@ test "help and version are successful informational commands" {
         assert output.contains("Usage: hound <COMMAND>")
         assert output.contains("--exclude-dir")
         assert output.contains("--pick-to")
-        assert output.contains("Bloodhound 0.2.0")
+        assert output.contains("Bloodhound 0.3.0")
     }
 }
 

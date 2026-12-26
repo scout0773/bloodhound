@@ -1,0 +1,169 @@
+namespace bloodhound
+
+priv fn browser_operand(screen: BrowseScreen, input: str) -> str {
+    host_join(screen.browser.directory.path, input)
+}
+
+priv fn prepare_operation(mut screen: BrowseScreen, op: FileOperation, path: str) needs { std.sys.Fs } {
+    if screen.operation_running { screen.browser.status = "A file operation is already running"; return }
+    let paths: Vec<str> = if op is .Rename | .Restore || screen.browser.marks.len() == 0 {
+        if path.is_empty() { [] } else { [path.clone()] }
+    } else { screen.browser.marks.items_view().to_vec() }
+    if paths.is_empty() { screen.browser.status = "Select an entry first"; return }
+    let label = file_operation_label(op)
+    if op is .Copy | .Move | .Rename {
+        let title = if op is .Rename { "Rename: new leaf name" } else { "$label: destination path (relative to this directory)" }
+        let text = if op is .Rename { std.path.file_name_in(std.path.host_flavor(), paths[0]) ?? "" } else { "" }
+        screen.prompt = .Some(Prompt { kind: .Destination, title, text, op, paths })
+    } else {
+        let notice = stage_operation(mut screen, op, paths, "")
+        if !notice.is_empty() { screen.browser.status = notice }
+    }
+}
+
+priv fn stage_operation(mut screen: BrowseScreen, op: FileOperation, paths: Vec<str>, destination: str) -> str needs { std.sys.Fs } {
+    try {
+        let plan = plan_transfers(op, paths, destination)?
+        validate_transfers(op, plan, true)?
+        let collisions: Vec<str> = []
+        let details: Vec<str> = []
+        for item in plan {
+            let source = display_path(item.source)
+            if item.collision.is_some() { collisions.push("Overwrite: ${display_path(item.target)}") }
+            if item.target.is_empty() { details.push(source) }
+            else {
+                details.push("From: $source")
+                details.push("To: ${display_path(item.target)}")
+            }
+        }
+        let label = file_operation_label(op)
+        if collisions.is_empty() && !(op is .Delete) {
+            queue_operation(mut screen, op, move plan)
+        } else {
+            for line in details { collisions.push(line.clone()) }
+            let title = if op is .Delete { "Type YES to delete ${plan.len()} item(s) recoverably" }
+                else { "Type YES to confirm replacement ($label)" }
+            screen.prompt = .Some(Prompt { kind: .ConfirmTransfer, title, op, plan, details: collisions })
+        }
+        ""
+    } catch {
+        InvalidArgument { message } => message,
+        std.sys.IoError { kind, path } => "${display_path(path)}: ${std.sys.IoKind.message(kind)}",
+    }
+}
+
+priv fn queue_operation(mut screen: BrowseScreen, op: FileOperation, move plan: Vec<Transfer>) {
+    screen.operation_running = true
+    screen.operation = .Some(OperationJob { op, plan })
+    screen.browser.status = "${file_operation_label(op)} queued…"
+}
+
+priv fn accept_prompt(mut screen: BrowseScreen, mut prompt: Prompt) -> bool needs { std.sys.Fs } {
+    let text = prompt.text.trim()
+    match prompt.kind {
+        .NewTab => {
+            let path = if text.is_empty() { screen.browser.directory.path.clone() } else { browser_operand(screen, text) }
+            open_tab(mut screen, path)
+            return true
+        },
+        .BookmarkName => {
+            let path = if text.is_empty() { screen.browser.directory.path.clone() } else { prompt.path.clone() }
+            let name = if text.is_empty() { std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone() } else { text.clone() }
+            screen.prompt = .Some(Prompt { kind: .Favorite, title: "Favorite? Type y or leave blank", path, name })
+            return true
+        },
+        .Favorite => {
+            if !text.is_empty() && text != "y" && text != "n" { prompt.notice = "Use y, n, or leave blank"; return false }
+            screen.prompt = .Some(Prompt { kind: .Shortcut, title: "Bookmark shortcut: 1–9 (blank for none)",
+                path: prompt.path.clone(), name: prompt.name.clone(), favorite: text == "y" })
+            return true
+        },
+        .Shortcut => {
+            let parsed: Option<u64> = try std.num.parse_u64(text)
+            if !text.is_empty() && parsed.is_none() { prompt.notice = "Enter a digit from 1 to 9, or leave it blank"; return false }
+            let item = Bookmark { path: prompt.path.clone(), name: prompt.name.clone(), favorite: prompt.favorite, key: parsed ?? 0 }
+            prompt.notice = change_workspace(mut screen, .Save(item))
+            if prompt.notice.is_empty() { screen.browser.status = "Bookmark saved" }
+        },
+        .RemoveBookmark => {
+            prompt.notice = change_workspace(mut screen, .Remove(text.clone()))
+            if prompt.notice.is_empty() { screen.browser.status = "Bookmark removed" }
+        },
+        .ClearHistory => {
+            if text != "YES" { prompt.notice = "Type YES to confirm"; return false }
+            prompt.notice = change_workspace(mut screen, .Clear)
+            if prompt.notice.is_empty() {
+                screen.browser.back.clear()
+                screen.browser.forward.clear()
+                for slot in mut screen.tabs {
+                    if std.mem.take(mut slot) is .Some(tab) {
+                        tab.browser.back.clear()
+                        tab.browser.forward.clear()
+                        slot = .Some(move tab)
+                    }
+                }
+                screen.browser.status = "History cleared"
+            }
+        },
+        .Retention => {
+            let parsed: Option<u64> = try std.num.parse_u64(text)
+            let .Some(count) = parsed else { prompt.notice = "Enter a number from 0 to 1000"; return false }
+            prompt.notice = change_workspace(mut screen, .Retain(count))
+            if prompt.notice.is_empty() { screen.browser.status = "History retention updated" }
+        },
+        .Destination => {
+            if text.is_empty() { prompt.notice = "Enter a destination"; return false }
+            let destination = if prompt.op is .Rename { prompt.text.clone() } else { browser_operand(screen, prompt.text) }
+            prompt.notice = stage_operation(mut screen, prompt.op, prompt.paths, destination)
+        },
+        .ConfirmTransfer => {
+            if text != "YES" { prompt.notice = "Type YES to confirm"; return false }
+            queue_operation(mut screen, prompt.op, std.mem.take(mut prompt.plan))
+            return true
+        },
+    }
+    prompt.notice.is_empty()
+}
+
+priv fn prompt_event(mut screen: BrowseScreen, ev: terminal.Event, input: [u8]) -> tui.Action needs { std.sys.Fs } {
+    let .Some(prompt) = std.mem.take(mut screen.prompt) else { return .None }
+    if key_is(ev, terminal.KEY_ESCAPE) { return .Redraw }
+    if key_is(ev, terminal.KEY_ENTER) {
+        if accept_prompt(mut screen, mut prompt) { return .Redraw }
+    } else if key_is(ev, terminal.KEY_UP) {
+        if prompt.first > 0 { prompt.first -= 1 }
+    } else if key_is(ev, terminal.KEY_DOWN) {
+        if prompt.first + 1 < prompt.details.len() { prompt.first += 1 }
+    } else if edit_term(prompt.text, ev, input) is .Some(text) { prompt.text = move text; prompt.notice = "" }
+    screen.prompt = .Some(move prompt)
+    .Redraw
+}
+
+priv fn apply_browser_update(mut screen: BrowseScreen, move update: PickerUpdate) -> tui.Action needs { std.sys.Fs } {
+    match move update {
+        .OperationProgress(text) => { screen.progress = move text; .Redraw },
+        .OperationDone(result) => {
+            screen.operation_running = false
+            screen.progress = ""
+            Browser.refresh(mut screen.browser)
+            for slot in mut screen.tabs {
+                if std.mem.take(mut slot) is .Some(tab) {
+                    tab.stale = true
+                    slot = .Some(move tab)
+                }
+            }
+            screen.git_path = ""
+            screen.browser.marks = Set.new<str>()
+            let rows: Vec<PanelRow> = []
+            for line in result.lines { rows.push(PanelRow { label: line.clone() }) }
+            let notice = "${rows.len() - result.errors} completed · ${result.errors} failed"
+            screen.browser.status = notice.clone()
+            screen.report = .Some(Panel { mode: .Report, rows, notice })
+            if screen.panel.is_none() && screen.prompt.is_none() && !screen.editing && !screen.picker.editing {
+                if screen.report is .Some(report) { screen.panel = .Some(report.clone()) }
+            }
+            .Redraw
+        },
+        other => Picker.update(mut screen.picker, move other),
+    }
+}
